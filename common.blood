@@ -1,0 +1,9 @@
+namespace ica_handla;
+
+pub struct Error {
+    pub message: str,
+    pub status: u16 = 0,
+    pub code: str = "",
+    pub waf: bool = false,
+}
+

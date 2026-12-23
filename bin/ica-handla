@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if command -v bun >/dev/null 2>&1 && bun --version >/dev/null 2>&1; then
-  BUN="$(command -v bun)"
-elif [ -x "$HOME/.local/share/mise/installs/bun/latest/bin/bun" ]; then
-  BUN="$HOME/.local/share/mise/installs/bun/latest/bin/bun"
-elif [ -x "$HOME/.local/share/mise/shims/bun" ]; then
-  BUN="$HOME/.local/share/mise/shims/bun"
+ROOT="$(dirname "$(readlink -f "$0")")/.."
+
+if [ -x "$ROOT/.build/ica-handla" ]; then
+  exec "$ROOT/.build/ica-handla" "$@"
+fi
+
+if command -v blood >/dev/null 2>&1; then
+  BLOOD="$(command -v blood)"
+elif [ -x "$HOME/.blood/bin/blood" ]; then
+  BLOOD="$HOME/.blood/bin/blood"
 else
-  echo "bun not found" >&2
+  echo "blood not found: install Blood from https://github.com/anomalyco/blood" >&2
   exit 127
 fi
-exec "$BUN" "$(dirname "$(readlink -f "$0")")/../src/index.ts" "$@"
+
+exec "$BLOOD" run "$ROOT" -- "$@"

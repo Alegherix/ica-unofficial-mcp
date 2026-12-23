@@ -1,0 +1,302 @@
+namespace ica_handla;
+
+pub struct Session {
+    pub store_id: str,
+    pub base_path: str,
+    pub cookie_header: str,
+    pub cookie_names: Vec<str>,
+    pub cookie_db: str,
+    pub user_agent: str,
+}
+
+priv struct Cookie {
+    name: str,
+    value: str,
+}
+
+const COOKIE_SQL: str = "select hex(host_key), hex(name), hex(value), hex(encrypted_value), expires_utc from cookies where host_key in ('handlaprivatkund.ica.se', '.handlaprivatkund.ica.se')"
+
+priv fn run_opt(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let result: Option<std.sys.Output> = try {
+        Option.Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+        std.sys.Nonzero { .. } => Option.None,
+    }
+    result
+}
+
+priv fn run_capture(cmd: std.sys.Command, what: str) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let result: std.sys.Output = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$what failed to start: ${kind}" },
+        std.sys.Nonzero { output } => fail Error { message: "$what failed: ${output.stderr.trim()}" },
+    }
+    result
+}
+
+priv fn hex_bytes(hex: str, what: str) -> Vec<u8> fails { Error } {
+    if hex.len() == 0 {
+        return Vec.new<u8>()
+    }
+    let bytes: Vec<u8> = try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        std.Malformed { .. } => fail Error { message: "invalid hex for $what" },
+    }
+    bytes
+}
+
+priv fn bytes_text(bytes: Vec<u8>, what: str) -> str fails { Error } {
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail Error { message: "invalid UTF-8 for $what" },
+    }
+    text
+}
+
+priv fn hex_text(hex: str, what: str) -> str fails { Error } {
+    bytes_text(hex_bytes(hex, what)?, what)?
+}
+
+priv fn cookie_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ICA_CHROME_COOKIE_DB") is .Some(value) {
+        if value.trim().len() > 0 {
+            return value
+        }
+    }
+    let home: str = std.sys.Env.var("HOME") ?? "/home"
+    std.path.join(home, ".config/chromium/Default/Cookies")
+}
+
+priv fn chromium_major() -> str needs { std.sys.Env, std.sys.Process } {
+    let bin: str = std.sys.Env.var("ICA_CHROMIUM_BIN") ?? "/usr/lib/chromium/chromium"
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--version")
+    let out = run_opt(cmd)
+    if out is .Some(o) {
+        let text: str = o.stdout
+        let at: u64 = 0
+        while at < text.len() {
+            let b: u8 = text.byte(at)
+            if b >= '0' && b <= '9' {
+                let start: u64 = at
+                while at < text.len() {
+                    let d: u8 = text.byte(at)
+                    if d < '0' || d > '9' { break }
+                    at = at + 1
+                }
+                if at > start {
+                    return text[start..at].clone()
+                }
+            } else {
+                at = at + 1
+            }
+        }
+    }
+    "155"
+}
+
+priv fn user_agent() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("ICA_USER_AGENT") is .Some(value) {
+        if value.trim().len() > 0 {
+            return value.trim().clone()
+        }
+    }
+    let major: str = chromium_major()
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+}
+
+priv fn keyring_secret() -> str needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if std.sys.Env.var("ICA_SAFE_STORAGE_KEY") is .Some(value) {
+        if value.trim().len() > 0 {
+            return value.trim().clone()
+        }
+    }
+    let apps = ["chromium", "chrome", "google-chrome"]
+    for app in apps {
+        let cmd = std.sys.command("secret-tool")
+        std.sys.arg(mut cmd, "lookup")
+        std.sys.arg(mut cmd, "application")
+        std.sys.arg(mut cmd, app)
+        if run_opt(cmd) is .Some(out) {
+            let secret: str = out.stdout.trim().clone()
+            if secret.len() > 0 {
+                return secret
+            }
+        }
+    }
+    fail Error { message: "Could not read the Chromium Safe Storage key from the keyring. Unlock it, or set ICA_SAFE_STORAGE_KEY." }
+}
+
+priv fn pbkdf2_key_hex(secret: str) -> str {
+    let secret_bytes: Vec<u8> = std.bytes.of_str(secret)
+    let salted: Vec<u8> = std.bytes.of_str("saltysalt")
+    salted.push_byte(0u8)
+    salted.push_byte(0u8)
+    salted.push_byte(0u8)
+    salted.push_byte(1u8)
+    let mac: [u8; 20] = std.crypto.hmac_sha1(secret_bytes.view_of(), salted.view_of())
+    std.enc.hex_str(mac[0..16])
+}
+
+priv fn decrypted_text(host: str, encrypted: Vec<u8>, key_hex: str) -> str needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if encrypted.len() < 4u64 {
+        fail Error { message: "encrypted cookie is too short" }
+    }
+    let cipher_b64: str = std.enc.base64_str(encrypted.view_of()[3..encrypted.len()], std.enc.Base64.Standard)
+    let script: str = "printf '%s' '$cipher_b64' | openssl enc -d -aes-128-cbc -a -A -base64 -K '$key_hex' -iv 20202020202020202020202020202020 | od -An -v -tx1"
+    let cmd = std.sys.shell_command(script)
+    let out = run_capture(cmd, "openssl")?
+    let clean: str = out.stdout.replace(" ", "").replace("\t", "").replace("\n", "")
+    let plain: Vec<u8> = hex_bytes(clean.trim().clone(), "decrypted cookie")?
+
+    let start: u64 = 0
+    if plain.len() >= 32u64 {
+        let host_bytes: Vec<u8> = std.bytes.of_str(host)
+        let hash: [u8; 32] = std.crypto.sha256(host_bytes.view_of())
+        let same: bool = true
+        for i in 0..32u64 {
+            if plain[i] != hash[i] {
+                same = false
+            }
+        }
+        if same {
+            start = 32u64
+        }
+    }
+    let value_bytes: [u8] = plain.view_of()[start..plain.len()]
+    let text: str = try {
+        std.text.from_utf8_slice(value_bytes)?
+    } catch {
+        std.Malformed { .. } => fail Error { message: "decrypted cookie is not valid UTF-8" },
+    }
+    text
+}
+
+priv fn sqlite_output(db: str) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("sqlite3")
+    std.sys.arg(mut cmd, "-readonly")
+    std.sys.arg(mut cmd, db)
+    std.sys.arg(mut cmd, COOKIE_SQL)
+    run_capture(cmd, "sqlite3")?
+}
+
+priv fn store_id_from_base_path(base_path: str) -> str {
+    if base_path.starts_with("/stores/") {
+        let id: str = base_path[8..base_path.len()].clone()
+        if id.len() > 0 {
+            return id
+        }
+    }
+    ""
+}
+
+pub fn load_session() -> Session needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let db: str = cookie_db_path()
+    let db_exists: bool = try {
+        std.sys.Fs.exists(db)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !db_exists {
+        fail Error { message: "Chromium cookie DB not found at $db. Set ICA_CHROME_COOKIE_DB." }
+    }
+    let out: std.sys.Output = sqlite_output(db)?
+    let secret: str = keyring_secret()?
+    let key_hex: str = pbkdf2_key_hex(secret)
+
+    let now_ms: i64 = std.time.wall_ns() / 1_000_000
+    let now_chrome_micros: i64 = (now_ms + 11_644_473_600_000i64) * 1_000i64
+
+    let cookies: Vec<Cookie> = Vec.new<Cookie>()
+    let names: Vec<str> = Vec.new<str>()
+    let base_path: str = ""
+    for line in out.stdout.lines() {
+        if line.trim().len() == 0 {
+            continue
+        }
+        let parts: Vec<str> = line.split("|")
+        if parts.len() != 5u64 {
+            continue
+        }
+        let host: str = hex_text(parts[0].clone().trim().clone(), "cookie host")?
+        let name: str = hex_text(parts[1].clone().trim().clone(), "cookie name")?
+        let plain_hex: str = parts[2].clone().trim().clone()
+        let enc_hex: str = parts[3].clone().trim().clone()
+        let expires: i64 = std.num.parse_i64(parts[4].clone().trim().clone()) ?? 0i64
+        if expires > 0i64 && expires < now_chrome_micros {
+            continue
+        }
+
+        let enc_bytes: Vec<u8> = hex_bytes(enc_hex, "encrypted cookie")?
+        let value: str = ""
+        if plain_hex.len() > 0 {
+            value = hex_text(plain_hex, "cookie value")?
+        } else if enc_bytes.len() > 0 {
+            value = decrypted_text(host, enc_bytes, key_hex)?
+        } else {
+            continue
+        }
+        if value.len() == 0 {
+            continue
+        }
+        let duplicate: bool = false
+        for existing in names {
+            if existing == name {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            continue
+        }
+        if name == "basePath" {
+            base_path = value.clone()
+        }
+        names.push(name.clone())
+        cookies.push(Cookie { name, value })
+    }
+
+    let store_id: str = ""
+    if std.sys.Env.var("ICA_STORE_ID") is .Some(value) {
+        if value.trim().len() > 0 {
+            store_id = value.trim().clone()
+        }
+    }
+    if store_id.len() == 0 {
+        store_id = store_id_from_base_path(base_path)
+    }
+    if store_id.len() == 0 {
+        fail Error { message: "No ICA store id found. Log into ICA Handla in Chromium with a store selected, or set ICA_STORE_ID." }
+    }
+
+    let header: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in cookies {
+        if c.name == "basePath" {
+            continue
+        }
+        header.push_str(c.name)
+        header.push_byte('=')
+        header.push_str(c.value)
+        header.push_str("; ")
+    }
+    header.push_str("basePath=/stores/")
+    header.push_str(store_id)
+    let cookie_header: str = try {
+        header.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Error { message: "cookie header is not valid UTF-8" },
+    }
+
+    names.sort()
+    Session {
+        store_id,
+        base_path: if base_path.len() > 0 { base_path } else { "/stores/${store_id}" },
+        cookie_header,
+        cookie_names: names,
+        cookie_db: db,
+        user_agent: user_agent(),
+    }
+}
