@@ -139,7 +139,7 @@ priv fn error_from_body(text: str, status: u16) -> Error {
 
 priv fn api_request(session: Session, method: str, path: str, body: Option<str>, content_type: Option<str>, csrf: Option<str>) -> str needs { http.Client } fails { Error } {
     let headers = request_headers(session, "application/json", content_type, csrf)
-    let url: str = "${BASE}$path"
+    let url: str = "${BASE}${session.base_path}$path"
     let resp: HttpResponse = http_call(method, url, headers, body)?
     if resp.status == 202u16 || resp.content_type.contains("text/html") {
         fail Error {
