@@ -27,7 +27,7 @@ cookies of a real Chromium session logged into ICA Handla.
 ## Setup
 
 ```bash
-git clone git@github.com:kognic-internal/ica-unofficial-mcp.git
+git clone git@github.com:Alegherix/ica-unofficial-mcp.git
 cd ica-unofficial-mcp
 bun install
 ln -sf "$PWD/bin/ica-handla" ~/.local/bin/ica-handla
