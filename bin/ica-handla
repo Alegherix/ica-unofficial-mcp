@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if command -v bun >/dev/null 2>&1 && bun --version >/dev/null 2>&1; then
+  BUN="$(command -v bun)"
+elif [ -x "$HOME/.local/share/mise/installs/bun/latest/bin/bun" ]; then
+  BUN="$HOME/.local/share/mise/installs/bun/latest/bin/bun"
+elif [ -x "$HOME/.local/share/mise/shims/bun" ]; then
+  BUN="$HOME/.local/share/mise/shims/bun"
+else
+  echo "bun not found" >&2
+  exit 127
+fi
+exec "$BUN" "$(dirname "$(readlink -f "$0")")/../src/index.ts" "$@"

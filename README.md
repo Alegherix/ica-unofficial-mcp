@@ -1,0 +1,162 @@
+# ICA Unofficial MCP
+
+Unofficial CLI (`ica-handla`) + MCP stdio server for **ICA Handla Online** (`handlaprivatkund.ica.se`).
+It wraps the same private web API the ICA storefront SPA uses, authenticated with the
+cookies of a real Chromium session logged into ICA Handla.
+
+- No browser automation, no Playwright, no CAPTCHA solving: reads cookies (and CSRF) from
+  the existing Chromium profile and makes plain HTTP requests.
+- Search products, read the cart, add/remove items, choose a delivery slot, inspect
+  payment options, and initiate checkout / complete PSP payment via API.
+- Requires a Swedish egress IP (ICA is Sweden-locked) and a live ICA Handla login in
+  Chromium (`~/.config/chromium/Default/Cookies`, profile `Default`).
+
+> Not affiliated with ICA. Private undocumented API; it can change or break without notice.
+> Use only on your own account, at low request volume, and respect ICA's terms.
+
+## Requirements
+
+- Bun (tested with Bun 1.4)
+- Chromium logged into ICA Handla with a store selected, currently open (or at least
+  with an unexpired cookie DB and `aws-waf-token`)
+- `secret-tool` (libsecret) providing `secret-tool lookup application chromium`
+  for cookie decryption; override with `ICA_SAFE_STORAGE_KEY` if needed
+- Developed and tested on Linux. macOS/Windows cookie + keyring paths are not implemented
+  yet; point `ICA_CHROME_COOKIE_DB` and `ICA_SAFE_STORAGE_KEY` at them manually.
+
+## Setup
+
+```bash
+git clone git@github.com:kognic-internal/ica-unofficial-mcp.git
+cd ica-unofficial-mcp
+bun install
+ln -sf "$PWD/bin/ica-handla" ~/.local/bin/ica-handla
+ica-handla session   # should show your store id and cookie names
+```
+
+Then register the MCP server in your client. Example for omp
+(`~/.omp/agent/mcp.json`, or project `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "ica-handla": {
+      "command": "/home/YOU/src/ica-unofficial-mcp/bin/ica-handla",
+      "args": ["mcp"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Keep ICA Handla open and logged in in Chromium while using it; the CLI reads the live
+cookie DB on each request and refreshes CSRF from the store page.
+
+## Usage
+
+```bash
+# CLI (./bin/ica-handla, or: bun src/index.ts)
+ica-handla session
+ica-handla search "mjölk" --limit 5
+ica-handla cart
+ica-handla add <productId> --quantity 1
+ica-handla set <productId> 2
+ica-handla remove <productId>
+
+ica-handla checkout
+ica-handla slots --days 7
+ica-handla select-slot <slotId>
+ica-handla payment-options
+ica-handla prepare
+
+# Real purchase attempt — explicit confirm required
+ica-handla place-order --confirm --type UNKNOWN
+ica-handla complete-payment <resultToken>
+
+ica-handla orders --limit 5
+ica-handla order <orderId>
+
+# MCP stdio server
+ica-handla mcp
+```
+
+CLI output is JSON on stdout, errors are JSON on stderr with exit code 1.
+
+### MCP tools
+
+| Tool | Purpose |
+|---|---|
+| `ica_session_info` | Detected store id and cookie names (no secrets) |
+| `ica_search_stores` | Find stores by postal code or list online stores |
+| `ica_search_products` | Search products in the current store (returns `productId`) |
+| `ica_get_cart` | Active cart with names, quantities, totals |
+| `ica_add_to_cart` | Increase quantity (delta) |
+| `ica_set_cart_quantity` | Set absolute quantity; 0 removes |
+| `ica_remove_from_cart` | Remove product |
+| `ica_get_checkout_summary` | Eligibility, restrictions, totals, slot expiry |
+| `ica_list_delivery_slots` | Bookable delivery slots |
+| `ica_select_delivery_slot` | Reserve + confirm a slot |
+| `ica_get_payment_options` | Payment groups, saved wallet items, payment checks |
+| `ica_checkout_prepare` | Summary + slots + payment options in one read-only call |
+| `ica_place_order` | **Real order attempt**; requires `confirm: true` |
+| `ica_complete_payment` | Validate PSP/3DS `resultToken` after payment auth |
+| `ica_list_orders` | Recent orders |
+| `ica_get_order` | One order by id |
+
+## Environment overrides
+
+| Variable | Effect |
+|---|---|
+| `ICA_CHROME_COOKIE_DB` | Path to Chromium `Cookies` SQLite DB |
+| `ICA_SAFE_STORAGE_KEY` | Keyring secret string (output of `secret-tool lookup application chromium`) |
+| `ICA_STORE_ID` | Override account/store id (default: from Chromium `basePath` cookie) |
+| `ICA_USER_AGENT` | Override UA (must match the browser that obtained `aws-waf-token`) |
+| `ICA_CHROMIUM_BIN` | Chromium binary used to derive the major version for UA |
+
+## Reverse-engineered API surface
+
+All requests go to `https://handlaprivatkund.ica.se`, with relative `/api/...` paths and
+the `basePath=/stores/{storeId}` cookie, `ecom-request-source: web`, browser UA, and
+`X-CSRF-TOKEN` (scraped from `"csrf":{"token":"..."}` on the store HTML page) for
+mutations.
+
+| Area | Endpoint | Notes |
+|---|---|---|
+| Stores | `GET https://handla.ica.se/api/store/v1?zip=NNNNN` | no WAF/auth |
+| Product search | `GET /api/webproductpagews/v6/product-pages/search?q=&tag=web&maxPageSize=&maxProductsToDecorate=&includeAdditionalPageInfo=true` | returns `productGroups[].decoratedProducts[]`, `metadata.nextPageToken` |
+| Product decoration | `PUT /api/webproductpagews/v6/products` | JSON array of product UUIDs → names/prices for cart |
+| Cart | `GET /api/cart/v1/carts/active` | items have `productId`/`quantity` (no names) |
+| Cart mutation | `POST /api/cart/v1/carts/active/apply-quantity` | body `[{productId, quantity}]` where `quantity` is a **delta**; negative removes |
+| Checkout summary | `GET /api/cart/v1/carts/active/checkout-summary` | eligibility, restrictions, totals, delivery, expiry |
+| Checkout start | `POST /api/cart/v1/carts/active/checkout-start` | `{shippingGroupType}` |
+| Slots | `POST /api/ecomslots/v2/slots` | `{deliveryDestinationId, regionId, displayConfiguration:"DELIVERY_METHOD", shippingGroupType, numberOfDays}` |
+| Select slot | `POST /api/ecomslots/v1/slots/reservation` then `PUT /api/ecomslots/v1/slots/confirm` | reservation `{regionId, slotId, deliveryDestinationId}`; confirm `{draftBasketId?, shippingGroupType, deliveryDestinationId, regionId}` |
+| Payment options | `POST /api/orderpayment/v2/payment-checkout-summary`, `GET /api/walletservice/v3/wallet-items`, `POST /api/paymentchecks/v1/payment-checks/available` | `productIds` required for summary |
+| Terms | `POST /api/order/v4/checkout/terms-and-conditions/acknowledge` | no body |
+| Place order | `POST /api/orderpayment/v2/checkout` | content-type `application/vnd.ocado.orderpayment.customer-initiated-active-session-based+json`; body `{billingAddressId?, paymentMethod:{group,type,toSave,walletItemId?}, paymentCheckIds?, redirectUrl}` |
+| Complete payment | `POST /api/orderpayment/v1/checkout/validate` | body `{resultToken}` → `orderId` |
+| Orders | `GET /api/order/v6/orders`, `GET /api/order/v6/orders/{id}` | `result` ids + `entities.order` map |
+
+### Order placement flow
+
+1. `ica_search_products` → `ica_add_to_cart` (repeat) → `ica_get_checkout_summary`.
+2. If delivery slot is missing/expired: `ica_list_delivery_slots` →
+   `ica_select_delivery_slot(slotId)` (reserve + confirm).
+3. `ica_checkout_prepare` to see totals, `canCheckout`, restrictions and payment options.
+4. `ica_place_order({confirm: true, paymentMethodType: ...})`.
+   - `status: "completed"` → order placed, returns `orderId` and confirmation URL.
+   - `status: "payment_required"` → ICA returned a hosted PSP authentication URL/session.
+     With no saved wallet card, payment requires the user to complete card/3DS/Swish in
+     the PSP page; then pass the `resultToken` to `ica_complete_payment`.
+5. `ica_get_order(orderId)` / `ica_list_orders` to verify.
+
+### Known limits
+
+- `aws-waf-token` is bound to the browser UA and IP and expires. If ICA answers with a
+  202/HTML WAF challenge, open the store page in the logged-in Chromium to refresh the
+  token, then retry. Cookies are read from Chromium on every request.
+- The final payment step cannot be fully automated when ICA returns a hosted PSP session
+  or external auth URL (3DS/Swish) and the account has no saved payment method. The tool
+  explicitly returns that URL/session rather than pretending the order completed.
+- ICAs Handla backend requires the store selected in the browser (`basePath` cookie);
+  switching stores is done in the browser for now (`ICA_STORE_ID` can override the id).

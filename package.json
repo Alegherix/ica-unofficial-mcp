@@ -1,0 +1,19 @@
+{
+  "name": "ica-unofficial-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Unofficial ICA Handla Online CLI + MCP server using a live Chromium login session",
+  "bin": {
+    "ica-handla": "./bin/ica-handla"
+  },
+  "scripts": {
+    "start": "bun src/index.ts",
+    "mcp": "bun src/index.ts mcp",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}
