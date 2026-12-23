@@ -1,6 +1,6 @@
 # ICA Unofficial MCP
 
-Unofficial CLI (`ica-handla`) + MCP stdio server for **ICA Handla Online** (`handlaprivatkund.ica.se`).
+Unofficial CLI (`ica-handla`) + MCP stdio server for **ICA Handla Online** (`handlaprivatkund.ica.se`), written in [Blood](https://github.com/anomalyco/blood).
 It wraps the same private web API the ICA storefront SPA uses, authenticated with the
 cookies of a real Chromium session logged into ICA Handla.
 
@@ -14,13 +14,17 @@ cookies of a real Chromium session logged into ICA Handla.
 > Not affiliated with ICA. Private undocumented API; it can change or break without notice.
 > Use only on your own account, at low request volume, and respect ICA's terms.
 
+> Blood is early pre-alpha and its `std.crypto` / `pkg/tls` are unaudited. This is a
+> personal tool, not production software.
+
 ## Requirements
 
-- Bun (tested with Bun 1.4)
+- [Blood](https://github.com/anomalyco/blood) (built and tested with `v0.0.19`) and its prerequisites (Clang 16+)
 - Chromium logged into ICA Handla with a store selected, currently open (or at least
   with an unexpired cookie DB and `aws-waf-token`)
 - `secret-tool` (libsecret) providing `secret-tool lookup application chromium`
   for cookie decryption; override with `ICA_SAFE_STORAGE_KEY` if needed
+- `sqlite3` and `openssl` (cookie DB reads and AES-128-CBC cookie decrypt)
 - Developed and tested on Linux. macOS/Windows cookie + keyring paths are not implemented
   yet; point `ICA_CHROME_COOKIE_DB` and `ICA_SAFE_STORAGE_KEY` at them manually.
 
@@ -29,10 +33,14 @@ cookies of a real Chromium session logged into ICA Handla.
 ```bash
 git clone git@github.com:Alegherix/ica-unofficial-mcp.git
 cd ica-unofficial-mcp
-bun install
+blood pkg lock
+blood build ica_handla.main -o .build/ica-handla
 ln -sf "$PWD/bin/ica-handla" ~/.local/bin/ica-handla
 ica-handla session   # should show your store id and cookie names
 ```
+
+`bin/ica-handla` runs `.build/ica-handla` when present, else falls back to
+`blood run <repo> -- ...` (slower startup).
 
 Then register the MCP server in your client. Example for omp
 (`~/.omp/agent/mcp.json`, or project `.mcp.json`):
@@ -55,7 +63,7 @@ cookie DB on each request and refreshes CSRF from the store page.
 ## Usage
 
 ```bash
-# CLI (./bin/ica-handla, or: bun src/index.ts)
+# CLI (./bin/ica-handla, or built .build/ica-handla directly)
 ica-handla session
 ica-handla search "mjölk" --limit 5
 ica-handla cart
@@ -113,6 +121,17 @@ CLI output is JSON on stdout, errors are JSON on stderr with exit code 1.
 | `ICA_USER_AGENT` | Override UA (must match the browser that obtained `aws-waf-token`) |
 | `ICA_CHROMIUM_BIN` | Chromium binary used to derive the major version for UA |
 
+## Source layout
+
+| File | Contents |
+|---|---|
+| `main.blood` | CLI commands, argument parsing, error JSON output, MCP entrypoint |
+| `mcp.blood` | JSON-RPC 2.0 stdio MCP server + `ica_*` tool dispatch |
+| `ica.blood` | ICA HTTP client, CSRF, response models, cart/slots/payment/orders |
+| `cookies.blood` | Chromium cookie DB read, keyring secret, AES/CBC cookie decrypt |
+| `common.blood` | Shared `Error` type |
+| `package.blood` | Blood package manifest (`http` dependency + grants) |
+
 ## Reverse-engineered API surface
 
 All requests go to `https://handlaprivatkund.ica.se`, with relative `/api/...` paths and
@@ -160,3 +179,5 @@ mutations.
   explicitly returns that URL/session rather than pretending the order completed.
 - ICAs Handla backend requires the store selected in the browser (`basePath` cookie);
   switching stores is done in the browser for now (`ICA_STORE_ID` can override the id).
+- Cookie decryption shells out to `openssl enc -d -aes-128-cbc` and reads Chromium's
+  cookie DB through `sqlite3`; `secret-tool` supplies the Linux keyring secret.

@@ -1,0 +1,311 @@
+namespace ica_handla;
+
+const MCP_VERSION: str = "0.1.0"
+
+const TOOLS_JSON: str = r#"[
+{"name":"ica_session_info","description":"Show the ICA Handla store/session detected from the logged-in Chromium profile (no secrets).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"ica_search_stores","description":"Find ICA stores. Pass a Swedish postal code for nearby stores, or omit it to list online-capable ICA stores.","inputSchema":{"type":"object","properties":{"zip":{"type":"string","description":"Swedish postal code, digits only"}},"additionalProperties":false}},
+{"name":"ica_search_products","description":"Search products in the currently selected ICA Handla store. Returns productId (UUID, needed for add_to_cart), name, brand, pack size, price, promotions, availability, and image.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Default 20"},"pageToken":{"type":"string","description":"nextPageToken from a previous search"}},"required":["query"],"additionalProperties":false}},
+{"name":"ica_get_cart","description":"Get the active ICA Handla cart with product names, quantities and totals.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"ica_add_to_cart","description":"Increase the quantity of a product in the active cart (delta). Use productId from ica_search_products.","inputSchema":{"type":"object","properties":{"productId":{"type":"string"},"quantity":{"type":"integer","minimum":1,"description":"Default 1"}},"required":["productId"],"additionalProperties":false}},
+{"name":"ica_set_cart_quantity","description":"Set a product quantity in the active cart to an absolute value. Quantity 0 removes the item.","inputSchema":{"type":"object","properties":{"productId":{"type":"string"},"quantity":{"type":"integer","minimum":0}},"required":["productId","quantity"],"additionalProperties":false}},
+{"name":"ica_remove_from_cart","description":"Remove a product entirely from the active cart.","inputSchema":{"type":"object","properties":{"productId":{"type":"string"}},"required":["productId"],"additionalProperties":false}},
+{"name":"ica_get_checkout_summary","description":"Read checkout eligibility, restrictions, totals, delivery slot and expiry for the active cart.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"ica_list_delivery_slots","description":"List bookable delivery slots (default: AVAILABLE slots only) for the active cart delivery destination.","inputSchema":{"type":"object","properties":{"numberOfDays":{"type":"integer","minimum":1,"maximum":21,"description":"Default 7"},"includeUnavailable":{"type":"boolean","description":"Default false"}},"additionalProperties":false}},
+{"name":"ica_select_delivery_slot","description":"Reserve and confirm a delivery slot for the active cart. Changes the cart delivery time.","inputSchema":{"type":"object","properties":{"slotId":{"type":"string"}},"required":["slotId"],"additionalProperties":false}},
+{"name":"ica_get_payment_options","description":"Read available payment method groups, saved wallet items (last four digits only), and payment checks.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"ica_checkout_prepare","description":"One read-only call that returns checkout summary, available delivery slots and payment options, plus readyToPlaceOrder.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+{"name":"ica_place_order","description":"SUBMIT A REAL ORDER for the current cart. Requires confirm=true and an explicit user request to purchase. Returns either completed (orderId) or payment_required (PSP authentication URL/session). Cannot be undone from this tool.","inputSchema":{"type":"object","properties":{"confirm":{"type":"boolean","description":"Must be true; only set when the user has explicitly asked to place this order"},"paymentMethodGroup":{"type":"string","description":"Default PAY_NOW"},"paymentMethodType":{"type":"string","description":"Default UNKNOWN (new card via hosted PSP)"},"walletItemId":{"type":"string"},"toSave":{"type":"boolean"},"paymentCheckIds":{"type":"array","items":{"type":"string"}},"billingAddressId":{"type":"string"},"acknowledgeTerms":{"type":"boolean","description":"Default true"}},"required":["confirm"],"additionalProperties":false}},
+{"name":"ica_complete_payment","description":"Finish a payment-required checkout by validating the PSP/3DS resultToken, returning the resulting orderId.","inputSchema":{"type":"object","properties":{"resultToken":{"type":"string"}},"required":["resultToken"],"additionalProperties":false}},
+{"name":"ica_list_orders","description":"List recent ICA Handla orders for this account.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}},
+{"name":"ica_get_order","description":"Get one ICA Handla order by orderId.","inputSchema":{"type":"object","properties":{"orderId":{"type":"string"}},"required":["orderId"],"additionalProperties":false}}
+]"#
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ErrorCodeOut {
+    code: Option<str>,
+    status: Option<u16>,
+    waf_challenge: Option<bool>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolErrorOut {
+    error: str,
+    code: ErrorCodeOut,
+}
+
+priv fn tool_error_payload(message: str, status: u16, code: str, waf: bool) -> str {
+    let out = ToolErrorOut {
+        error: message.clone(),
+        code: ErrorCodeOut {
+            code: if code.len() > 0u64 { Option.Some(code.clone()) } else { Option.None },
+            status: if status > 0u16 { Option.Some(status) } else { Option.None },
+            waf_challenge: if waf { Option.Some(true) } else { Option.None },
+        },
+    }
+    std.json.encode(out)
+}
+
+priv fn arg_cursor(params: Option<std.json.Cursor>) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if params is .Some(p) {
+        if p.opt_field("arguments")? is .Some(args) {
+            if args.kind()? is .Object {
+                return Option.Some(args)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn arg_str(args: Option<std.json.Cursor>, key: str) -> Option<str> fails { std.json.Bad } {
+    if args is .Some(a) {
+        return a.opt_str(key)?
+    }
+    Option.None
+}
+
+priv fn arg_u64(args: Option<std.json.Cursor>, key: str) -> Option<u64> fails { std.json.Bad } {
+    if args is .Some(a) {
+        return a.opt_u64(key)?
+    }
+    Option.None
+}
+
+priv fn arg_bool(args: Option<std.json.Cursor>, key: str) -> Option<bool> fails { std.json.Bad } {
+    if args is .Some(a) {
+        return a.opt_bool(key)?
+    }
+    Option.None
+}
+
+priv fn arg_str_array(args: Option<std.json.Cursor>, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = Vec.new()
+    if args is .Some(a) {
+        if a.opt_field(key)? is .Some(arr) {
+            let it = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(el) => out.push(el.as_str()?),
+                    .None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn required_str(value: Option<str>, key: str) -> str fails { Error } {
+    if value is .Some(v) {
+        let trimmed: str = v.trim().clone()
+        if trimmed.len() > 0u64 {
+            return trimmed
+        }
+    }
+    fail Error { message: "$key is required" }
+}
+
+priv fn dispatch_tool(name: str, args: Option<std.json.Cursor>) -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error, std.json.Bad } {
+    if name == "ica_session_info" {
+        return session_info()?
+    }
+    if name == "ica_search_stores" {
+        let zip: Option<str> = arg_str(args, "zip")?
+        let cleaned: Option<str> = Option.None
+        if zip is .Some(z) && z.trim().len() > 0u64 {
+            cleaned = Option.Some(z.trim().clone())
+        }
+        return search_stores(cleaned)?
+    }
+    if name == "ica_search_products" {
+        let query: str = required_str(arg_str(args, "query")?, "query")?
+        let limit: u64 = arg_u64(args, "limit")? ?? 20u64
+        let page_token: Option<str> = arg_str(args, "pageToken")?
+        return search_products(query, limit, page_token)?
+    }
+    if name == "ica_get_cart" {
+        return get_cart()?
+    }
+    if name == "ica_add_to_cart" {
+        let product_id: str = required_str(arg_str(args, "productId")?, "productId")?
+        let quantity: u64 = arg_u64(args, "quantity")? ?? 1u64
+        return add_to_cart(product_id, quantity)?
+    }
+    if name == "ica_set_cart_quantity" {
+        let product_id: str = required_str(arg_str(args, "productId")?, "productId")?
+        let quantity_opt: Option<u64> = arg_u64(args, "quantity")?
+        let .Some(quantity) = quantity_opt else {
+            fail Error { message: "quantity is required" }
+        }
+        return set_cart_quantity(product_id, quantity)?
+    }
+    if name == "ica_remove_from_cart" {
+        let product_id: str = required_str(arg_str(args, "productId")?, "productId")?
+        return remove_from_cart(product_id)?
+    }
+    if name == "ica_get_checkout_summary" {
+        return get_checkout_summary()?
+    }
+    if name == "ica_list_delivery_slots" {
+        let days: u64 = arg_u64(args, "numberOfDays")? ?? 7u64
+        let include: bool = arg_bool(args, "includeUnavailable")? ?? false
+        return list_slots(days, include)?
+    }
+    if name == "ica_select_delivery_slot" {
+        let slot_id: str = required_str(arg_str(args, "slotId")?, "slotId")?
+        return select_slot(slot_id)?
+    }
+    if name == "ica_get_payment_options" {
+        return get_payment_options()?
+    }
+    if name == "ica_checkout_prepare" {
+        return checkout_prepare()?
+    }
+    if name == "ica_place_order" {
+        let confirm: bool = arg_bool(args, "confirm")? ?? false
+        if !confirm {
+            fail Error { message: "ica_place_order requires confirm=true; only call it when the user explicitly asks to place the order.", code: "CONFIRM_REQUIRED" }
+        }
+        let req = PlaceOrderRequest {
+            confirm: true,
+            payment_method_group: arg_str(args, "paymentMethodGroup")?,
+            payment_method_type: arg_str(args, "paymentMethodType")?,
+            wallet_item_id: arg_str(args, "walletItemId")?,
+            to_save: arg_bool(args, "toSave")? ?? false,
+            payment_check_ids: arg_str_array(args, "paymentCheckIds")?,
+            billing_address_id: arg_str(args, "billingAddressId")?,
+            acknowledge_terms: arg_bool(args, "acknowledgeTerms")? ?? true,
+        }
+        return place_order(req)?
+    }
+    if name == "ica_complete_payment" {
+        let token: str = required_str(arg_str(args, "resultToken")?, "resultToken")?
+        return complete_payment(token)?
+    }
+    if name == "ica_list_orders" {
+        let limit: u64 = arg_u64(args, "limit")? ?? 10u64
+        return list_orders(limit)?
+    }
+    if name == "ica_get_order" {
+        let order_id: str = required_str(arg_str(args, "orderId")?, "orderId")?
+        return get_order(order_id)?
+    }
+    fail Error { message: "Unknown tool: $name", code: "UNKNOWN_TOOL" }
+}
+
+priv fn rpc_error_object(id_text: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_text},\"error\":{\"code\":${code},\"message\":\"${message}\"}}"
+}
+
+priv fn handle_mcp_line(line: str) -> Option<str> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.json.Bad } {
+    let src: Vec<u8> = std.bytes.of_str(line)
+    let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+    let id_opt: Option<std.json.Cursor> = root.get_field("id")?
+    if id_opt is .None {
+        return Option.None
+    }
+    let .Some(id_cursor) = id_opt else {
+        return Option.None
+    }
+    let id_text: str = try {
+        std.text.from_utf8_slice(id_cursor.raw()?)?
+    } catch {
+        std.Malformed { .. } => "null",
+        _ => ?,
+    }
+    let method: str = root.opt_str("method")? ?? ""
+    let params: Option<std.json.Cursor> = root.opt_field("params")?
+
+    if method == "initialize" {
+        let proto: str = "2024-11-05"
+        if params is .Some(p) {
+            if p.opt_str("protocolVersion")? is .Some(v) {
+                proto = v
+            }
+        }
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":${id_text},\"result\":{\"protocolVersion\":\"${proto}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ica-handla\",\"version\":\"${MCP_VERSION}\"}}}")
+    }
+    if method == "ping" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":${id_text},\"result\":{}}")
+    }
+    if method == "tools/list" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":${id_text},\"result\":{\"tools\":${TOOLS_JSON}}}")
+    }
+    if method == "tools/call" {
+        if params is .None {
+            return Option.Some(rpc_error_object(id_text, -32602, "Invalid params"))
+        }
+        let .Some(p) = params else {
+            return Option.Some(rpc_error_object(id_text, -32602, "Invalid params"))
+        }
+        let name: str = p.opt_str("name")? ?? ""
+        let args: Option<std.json.Cursor> = arg_cursor(Option.Some(p))?
+        let outcome: (str, bool) = try {
+            let payload: str = dispatch_tool(name, args)?
+            (payload, false)
+        } catch {
+            Error { message, status, code, waf } => (tool_error_payload(message, status, code, waf), true),
+            std.json.Bad { .. } => (tool_error_payload("Invalid tool arguments", 0u16, "BAD_PARAMS", false), true),
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        out.push_str(id_text)
+        out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+        std.json.push_str(mut out, outcome.0)
+        out.push_str("}]")
+        if outcome.1 {
+            out.push_str(",\"isError\":true")
+        }
+        out.push_str("}}")
+        let text: str = try {
+            out.to_str()?
+        } catch {
+            std.Malformed { .. } => return Option.Some(rpc_error_object(id_text, -32603, "Internal error")),
+        }
+        return Option.Some(text)
+    }
+    Option.Some(rpc_error_object(id_text, -32601, "Method not found"))
+}
+
+pub fn run_mcp() -> () needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let keep_going: bool = true
+    while keep_going {
+        let got: u64 = std.sys.Stdio.read_in(mut pending)?
+        let processing: bool = true
+        while processing {
+            let at: u64 = pending.view_of().find_byte(0u64, pending.len(), '\n')
+            if at >= pending.len() {
+                processing = false
+            } else {
+                let line_opt: Option<str> = try {
+                    Option.Some(pending.to_str_range(0u64, at)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                pending.consume(at + 1u64)
+                if line_opt is .Some(line) {
+                    if line.trim().len() > 0u64 {
+                        let reply: (bool, str) = try {
+                            let handled: Option<str> = handle_mcp_line(line)?
+                            if handled is .Some(text) {
+                                (true, text)
+                            } else {
+                                (false, "")
+                            }
+                        } catch {
+                            std.json.Bad { .. } => (true, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"),
+                        }
+                        if reply.0 {
+                            std.sys.Stdio.write_out("${reply.1}\n")?
+                        }
+                    }
+                }
+            }
+        }
+        if got == 0u64 {
+            keep_going = false
+        }
+    }
+}

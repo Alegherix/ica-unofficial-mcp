@@ -1,0 +1,244 @@
+namespace ica_handla;
+
+const HELP_TEXT: str = "ica-handla 0.1.0 — unofficial ICA Handla CLI + MCP server\n\nUsage:\n  ica-handla mcp                       Run MCP stdio server\n  ica-handla session                   Show detected store and cookie names\n  ica-handla store [zip]               Search stores (postal code optional)\n  ica-handla search <query> [--limit N] [--page-token T]\n  ica-handla cart                      Show the active cart\n  ica-handla add <productId> [--quantity N]\n  ica-handla set <productId> <quantity>\n  ica-handla remove <productId>\n  ica-handla checkout                  Show checkout summary\n  ica-handla slots [--days N] [--all]\n  ica-handla select-slot <slotId>\n  ica-handla payment-options           Show payment groups / wallet items\n  ica-handla prepare                   Summary + slots + payment options\n  ica-handla place-order --confirm [--group PAY_NOW] [--type UNKNOWN] [--wallet-id ID] [--save] [--no-terms]\n  ica-handla complete-payment <resultToken>\n  ica-handla orders [--limit N]\n  ica-handla order <orderId>\n\nCookies are read live from the logged-in Chromium profile (default ~/.config/chromium/Default/Cookies).\nEnv overrides: ICA_CHROME_COOKIE_DB, ICA_SAFE_STORAGE_KEY, ICA_STORE_ID, ICA_USER_AGENT, ICA_CHROMIUM_BIN.\n"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CliErrorOut {
+    error: str,
+    code: Option<str>,
+    status: Option<u16>,
+    waf_challenge: Option<bool>,
+}
+
+priv fn parse_u64_arg(value: str, what: str) -> u64 fails { Error } {
+    let parsed: u64 = try {
+        std.num.parse_u64(value.trim().clone())?
+    } catch {
+        _ => fail Error { message: "$what must be a non-negative integer" },
+    }
+    parsed
+}
+
+priv fn run_command(args: Vec<str>) -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    if args.len() == 0 {
+        fail Error { message: "usage: ica-handla <command> (run ica-handla help)" }
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "session" {
+        return session_info()?
+    }
+    if cmd == "store" {
+        let zip: Option<str> = Option.None
+        if args.len() >= 2u64 && args[1].trim().len() > 0u64 {
+            zip = Option.Some(args[1].trim().clone())
+        }
+        return search_stores(zip)?
+    }
+    if cmd == "search" {
+        if args.len() < 2u64 {
+            fail Error { message: "search requires a query" }
+        }
+        let query: str = args[1].clone()
+        let limit: u64 = 20u64
+        let token: Option<str> = Option.None
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1u64 < args.len() {
+                limit = parse_u64_arg(args[i + 1u64].clone(), "limit")?
+                i = i + 2u64
+            } else if args[i] == "--page-token" && i + 1u64 < args.len() {
+                token = Option.Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        return search_products(query, limit, token)?
+    }
+    if cmd == "cart" {
+        return get_cart()?
+    }
+    if cmd == "add" {
+        if args.len() < 2u64 {
+            fail Error { message: "add requires a productId" }
+        }
+        let quantity: u64 = 1u64
+        let i: u64 = 2u64
+        while i < args.len() {
+            if (args[i] == "--quantity" || args[i] == "--qty") && i + 1u64 < args.len() {
+                quantity = parse_u64_arg(args[i + 1u64].clone(), "quantity")?
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        return add_to_cart(args[1].clone(), quantity)?
+    }
+    if cmd == "set" {
+        if args.len() < 3u64 {
+            fail Error { message: "set requires a productId and quantity" }
+        }
+        let quantity: u64 = parse_u64_arg(args[2].clone(), "quantity")?
+        return set_cart_quantity(args[1].clone(), quantity)?
+    }
+    if cmd == "remove" {
+        if args.len() < 2u64 {
+            fail Error { message: "remove requires a productId" }
+        }
+        return remove_from_cart(args[1].clone())?
+    }
+    if cmd == "checkout" {
+        return get_checkout_summary()?
+    }
+    if cmd == "slots" {
+        let days: u64 = 7u64
+        let include_unavailable: bool = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--days" && i + 1u64 < args.len() {
+                days = parse_u64_arg(args[i + 1u64].clone(), "days")?
+                i = i + 2u64
+            } else if args[i] == "--all" {
+                include_unavailable = true
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        return list_slots(days, include_unavailable)?
+    }
+    if cmd == "select-slot" {
+        if args.len() < 2u64 {
+            fail Error { message: "select-slot requires a slotId" }
+        }
+        return select_slot(args[1].clone())?
+    }
+    if cmd == "payment-options" {
+        return get_payment_options()?
+    }
+    if cmd == "prepare" {
+        return checkout_prepare()?
+    }
+    if cmd == "orders" {
+        let limit: u64 = 10u64
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1u64 < args.len() {
+                limit = parse_u64_arg(args[i + 1u64].clone(), "limit")?
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        return list_orders(limit)?
+    }
+    if cmd == "order" {
+        if args.len() < 2u64 {
+            fail Error { message: "order requires an orderId" }
+        }
+        return get_order(args[1].clone())?
+    }
+    if cmd == "place-order" {
+        let confirm: bool = false
+        let group: Option<str> = Option.None
+        let method_type: Option<str> = Option.None
+        let wallet_id: Option<str> = Option.None
+        let billing_id: Option<str> = Option.None
+        let to_save: bool = false
+        let no_terms: bool = false
+        let payment_check_ids: Vec<str> = Vec.new()
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--confirm" {
+                confirm = true
+                i = i + 1u64
+            } else if args[i] == "--group" && i + 1u64 < args.len() {
+                group = Option.Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if args[i] == "--type" && i + 1u64 < args.len() {
+                method_type = Option.Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if args[i] == "--wallet-id" && i + 1u64 < args.len() {
+                wallet_id = Option.Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if args[i] == "--billing-address-id" && i + 1u64 < args.len() {
+                billing_id = Option.Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if args[i] == "--payment-check-id" && i + 1u64 < args.len() {
+                payment_check_ids.push(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if args[i] == "--save" {
+                to_save = true
+                i = i + 1u64
+            } else if args[i] == "--no-terms" {
+                no_terms = true
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        if !confirm {
+            fail Error { message: "place-order requires --confirm; only use it when you intend to submit the order.", code: "CONFIRM_REQUIRED" }
+        }
+        let req = PlaceOrderRequest {
+            confirm: true,
+            payment_method_group: clone_opt_str(group),
+            payment_method_type: clone_opt_str(method_type),
+            wallet_item_id: clone_opt_str(wallet_id),
+            to_save,
+            payment_check_ids,
+            billing_address_id: clone_opt_str(billing_id),
+            acknowledge_terms: !no_terms,
+        }
+        return place_order(req)?
+    }
+    if cmd == "complete-payment" {
+        if args.len() < 2u64 {
+            fail Error { message: "complete-payment requires a resultToken" }
+        }
+        return complete_payment(args[1].clone())?
+    }
+    fail Error { message: "Unknown command: $cmd" }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 {
+            let first: str = args[0].trim().clone()
+            if first == "help" || first == "--help" || first == "-h" {
+                let _ = try { std.sys.Stdio.write_out(HELP_TEXT)?; true } catch { std.sys.IoError { .. } => false }
+                return 0u8
+            }
+            if first == "mcp" {
+                let ok: bool = try {
+                    run_mcp()?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok { return 0u8 } else { return 1u8 }
+            }
+        }
+        let result: Option<str> = try {
+            Option.Some(run_command(args)?)
+        } catch {
+            Error { message, status, code, waf } => {
+                let payload = CliErrorOut {
+                    error: message,
+                    code: if code.len() > 0u64 { Option.Some(code) } else { Option.None },
+                    status: if status > 0u16 { Option.Some(status) } else { Option.None },
+                    waf_challenge: if waf { Option.Some(true) } else { Option.None },
+                }
+                let text: str = std.json.encode(payload)
+                std.sys.Stdio.eprintln(text)
+                return 1u8
+            },
+        }
+        if result is .Some(text) {
+            let _ = try { std.sys.Stdio.write_out("$text\n")?; true } catch { std.sys.IoError { .. } => false }
+        }
+        0u8
+    }
+}

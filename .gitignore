@@ -1,3 +1,5 @@
+.blood/
+.build/
 node_modules/
 .env
 .env.*

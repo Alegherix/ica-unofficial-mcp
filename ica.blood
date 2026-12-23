@@ -1,0 +1,2334 @@
+namespace ica_handla;
+
+const BASE: str = "https://handlaprivatkund.ica.se"
+const STORE_LOOKUP: str = "https://handla.ica.se/api/store/v1"
+
+priv struct HttpResponse {
+    status: u16,
+    content_type: str,
+    text: str,
+}
+
+priv fn add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Error } {
+    try {
+        req.with_header(name, value)?
+    } catch {
+        _ => fail Error { message: "invalid HTTP header: $name" },
+    }
+}
+
+priv fn http_call(method: str, url: str, headers: Vec<(str, str)>, body: Option<str>) -> HttpResponse needs { http.Client } fails { Error } {
+    let req: http.ClientRequest = match method {
+        "POST" => http.ClientRequest.post(url),
+        "PUT" => http.ClientRequest.put(url),
+        "DELETE" => http.ClientRequest.delete(url),
+        _ => http.ClientRequest.get(url),
+    }
+    let req = req.with_timeout(http.ClientTimeout.default())
+    let req = req.with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+    for (name, value) in headers {
+        req = add_header(move req, name, value)?
+    }
+    if body is .Some(data) {
+        req = req.with_text_body(data)
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { .. } => fail Error { message: "ICA request failed (network/TLS)" },
+        http.ClientError.Response { status, .. } => fail Error { message: "ICA response failed", status },
+    }
+    let status: u16 = resp.status
+    let content_type: str = resp.header("content-type") ?? ""
+    let text: str = try {
+        resp.text()?
+    } catch {
+        http.ClientError.Request { .. } => fail Error { message: "ICA response decode failed" },
+        http.ClientError.Response { .. } => fail Error { message: "ICA response decode failed", status },
+    }
+    HttpResponse { status, content_type, text }
+}
+
+priv fn request_headers(session: Session, accept: str, content_type: Option<str>, csrf: Option<str>) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("User-Agent", session.user_agent.clone()))
+    headers.push(("Accept", accept.clone()))
+    headers.push(("Accept-Language", "sv-SE,sv;q=0.9,en;q=0.8"))
+    headers.push(("ecom-request-source", "web"))
+    headers.push(("Cookie", session.cookie_header.clone()))
+    headers.push(("Origin", BASE))
+    headers.push(("Referer", "${BASE}/stores/${session.store_id}/"))
+    if content_type is .Some(ct) {
+        headers.push(("Content-Type", ct.clone()))
+    }
+    if csrf is .Some(token) {
+        headers.push(("X-CSRF-TOKEN", token.clone()))
+    }
+    headers
+}
+
+priv fn find_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    let res: Option<u64> = try {
+        Option.Some(s.find_from(needle, from)?)
+    } catch {
+        NotFound {} => Option.None,
+    }
+    res
+}
+
+priv fn extract_csrf(html: str) -> Option<str> {
+    let p0 = find_opt(html, "\"csrf\"", 0u64)?
+    let p1 = find_opt(html, "\"token\"", p0)?
+    let p2 = find_opt(html, ":", p1)?
+    let q1 = find_opt(html, "\"", p2)?
+    let q2 = find_opt(html, "\"", q1 + 1u64)?
+    let token: str = html[q1 + 1u64..q2].clone()
+    if token.len() == 36u64 {
+        Option.Some(token)
+    } else {
+        Option.None
+    }
+}
+
+priv fn fetch_csrf(session: Session) -> str needs { http.Client } fails { Error } {
+    let headers = request_headers(session, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", Option.None, Option.None)
+    let url: str = "${BASE}/stores/${session.store_id}/"
+    let resp: HttpResponse = http_call("GET", url, headers, Option.None)?
+    if resp.status == 202u16 || resp.status == 403u16 || resp.content_type.contains("text/html") && resp.status >= 400u16 {
+        fail Error {
+            message: "ICA WAF challenge while loading the store page (HTTP ${resp.status}). Open https://handlaprivatkund.ica.se/stores/${session.store_id}/ in Chromium, then retry.",
+            status: resp.status,
+            code: "WAF",
+            waf: true,
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail Error { message: "Store page request failed (HTTP ${resp.status}). Session may be logged out.", status: resp.status }
+    }
+    if extract_csrf(resp.text) is .Some(token) {
+        token
+    } else {
+        fail Error { message: "CSRF token not found in the Handla store page HTML. Log in again in Chromium or complete the WAF challenge." }
+    }
+}
+
+priv fn error_from_body(text: str, status: u16) -> Error {
+    let message: str = "ICA API error"
+    let code: str = ""
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    if parsed is .Some(v) {
+        if v.get_view("message") is .Some(mv) {
+            if mv.as_str() is .Some(s) {
+                message = s.clone()
+            }
+        }
+        if v.get_view("code") is .Some(cv) {
+            if cv.as_str() is .Some(s) {
+                code = s.clone()
+            }
+        }
+    } else if text.trim().len() > 0 {
+        message = text.trim().clone()
+    }
+    Error { message, status, code }
+}
+
+priv fn api_request(session: Session, method: str, path: str, body: Option<str>, content_type: Option<str>, csrf: Option<str>) -> str needs { http.Client } fails { Error } {
+    let headers = request_headers(session, "application/json", content_type, csrf)
+    let url: str = "${BASE}$path"
+    let resp: HttpResponse = http_call(method, url, headers, body)?
+    if resp.status == 202u16 || resp.content_type.contains("text/html") {
+        fail Error {
+            message: "ICA WAF challenge (HTTP ${resp.status}). Open https://handlaprivatkund.ica.se/stores/${session.store_id}/ in Chromium, then retry.",
+            status: resp.status,
+            code: "WAF",
+            waf: true,
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail error_from_body(resp.text, resp.status)
+    }
+    resp.text
+}
+
+priv fn api_get(session: Session, path: str) -> str needs { http.Client } fails { Error } {
+    api_request(session, "GET", path, Option.None, Option.None, Option.None)?
+}
+
+priv fn api_send(session: Session, method: str, path: str, body: Option<str>, content_type: str, csrf: str) -> str needs { http.Client } fails { Error } {
+    api_request(session, method, path, body, Option.Some(content_type.clone()), Option.Some(csrf.clone()))?
+}
+
+priv fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let unreserved: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((c & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SessionInfoOut {
+    store_id: str,
+    base_path: str,
+    cookie_names: Vec<str>,
+    cookie_db: str,
+    user_agent: str,
+}
+
+pub fn session_info() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    let session: Session = load_session()?
+    let out = SessionInfoOut {
+        store_id: session.store_id,
+        base_path: session.base_path,
+        cookie_names: session.cookie_names,
+        cookie_db: session.cookie_db,
+        user_agent: session.user_agent,
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StoreOut {
+    store_id: str,
+    name: str,
+    city: Option<str>,
+    street: Option<str>,
+    zip_code: Option<str>,
+    online: bool,
+    delivery_methods: Vec<str>,
+    slug: Option<str>,
+    is_current: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StoreSearchOut {
+    count: u64,
+    current_store_id: str,
+    stores: Vec<StoreOut>,
+}
+
+priv fn string_array(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = Vec.new()
+    if c.opt_field(key)? is .Some(arr) {
+        let it = arr
+        loop {
+            match it.next_elem()? {
+                .Some(el) => {
+                    out.push(el.as_str()?)
+                },
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+priv fn store_from(c: std.json.Cursor, current_store: str) -> StoreOut fails { std.json.Bad } {
+    let account: str = c.opt_str("accountId")? ?? ""
+    let name: str = c.opt_str("name")? ?? ""
+    let is_current: bool = account == current_store
+    let online: bool = false
+    if c.opt_str("onlineVersion")? is .Some(version) {
+        let v: u64 = std.num.parse_u64(version) ?? 0u64
+        online = v >= 2u64
+    }
+    StoreOut {
+        store_id: account,
+        name,
+        city: c.opt_str("city")?,
+        street: c.opt_str("street")?,
+        zip_code: c.opt_str("zipCode")?,
+        online,
+        delivery_methods: string_array(c, "deliveryMethods")?,
+        slug: c.opt_str("slug")?,
+        is_current,
+    }
+}
+
+priv fn collect_stores(c: std.json.Cursor, current_store: str, include_offline: bool, mut seen: Vec<str>, mut out: Vec<StoreOut>) -> () fails { std.json.Bad } {
+    match c.kind()? {
+        .Object => {
+            if c.opt_str("accountId")? is .Some(_) && c.opt_str("name")? is .Some(_) {
+                let s: StoreOut = store_from(c, current_store)?
+                if (include_offline || s.online) && !seen.contains(s.store_id.clone()) {
+                    seen.push(s.store_id.clone())
+                    out.push(move s)
+                }
+            }
+            let fields = c
+            loop {
+                match fields.next_field()? {
+                    .Some(field) => {
+                        collect_stores(field.value, current_store, include_offline, mut seen, mut out)?
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .Array => {
+            let items = c
+            loop {
+                match items.next_elem()? {
+                    .Some(el) => {
+                        collect_stores(el, current_store, include_offline, mut seen, mut out)?
+                    },
+                    .None => break,
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn search_stores(zip: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let session: Session = load_session()?
+    let include_offline: bool = zip is .Some(_)
+    let url: str = if zip is .Some(z) {
+        "${STORE_LOOKUP}?zip=${url_encode(z)}"
+    } else {
+        "${STORE_LOOKUP}?groupby=citygroup&customerType=B2C"
+    }
+    let headers: Vec<(str, str)> = Vec.new()
+    headers.push(("User-Agent", session.user_agent.clone()))
+    headers.push(("Accept", "application/json"))
+    let resp: HttpResponse = http_call("GET", url, headers, Option.None)?
+    if resp.status < 200u16 || resp.status >= 300u16 || resp.content_type.contains("text/html") {
+        fail Error { message: "Store lookup failed (HTTP ${resp.status})", status: resp.status }
+    }
+    let src: Vec<u8> = std.bytes.of_str(resp.text)
+    let stores: Vec<StoreOut> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        collect_stores(root, session.store_id, include_offline, mut seen, mut stores)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Store lookup returned unexpected JSON" },
+    }
+    let out = StoreSearchOut {
+        count: stores.len(),
+        current_store_id: session.store_id,
+        stores,
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UnitPriceOut {
+    amount: str,
+    currency: str,
+    per: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ProductOut {
+    product_id: str,
+    retailer_product_id: Option<str>,
+    name: Option<str>,
+    brand: Option<str>,
+    pack_size: Option<str>,
+    price: Option<str>,
+    promo_price: Option<str>,
+    unit_price: Option<UnitPriceOut>,
+    promotions: Vec<str>,
+    available: bool,
+    max_quantity_reached: bool,
+    quantity_in_basket: u64,
+    image: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SearchOut {
+    query: str,
+    store_id: str,
+    count: u64,
+    products: Vec<ProductOut>,
+    next_page_token: Option<str>,
+}
+
+priv fn money_from(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let amount: str = c.opt_str("amount")? ?? ""
+    if amount.len() == 0 {
+        return Option.None
+    }
+    let currency: str = c.opt_str("currency")? ?? "SEK"
+    Option.Some("$amount $currency")
+}
+
+priv fn money_field(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(obj) {
+        return money_from(obj)?
+    }
+    Option.None
+}
+
+priv fn unit_price_from(c: std.json.Cursor) -> Option<UnitPriceOut> fails { std.json.Bad } {
+    if c.opt_field("unitPrice")? is .Some(unit) {
+        if unit.opt_field("price")? is .Some(p) {
+            let amount: str = p.opt_str("amount")? ?? ""
+            if amount.len() > 0 {
+                let currency: str = p.opt_str("currency")? ?? "SEK"
+                let per: Option<str> = unit.opt_str("unitName")?
+                if per is .None {
+                    per = unit.opt_str("unit")?
+                }
+                return Option.Some(UnitPriceOut { amount, currency, per })
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn product_from(c: std.json.Cursor) -> ProductOut fails { std.json.Bad } {
+    let product_id: str = c.opt_str("productId")? ?? ""
+
+    let promotions: Vec<str> = Vec.new()
+    if c.opt_field("promotions")? is .Some(arr) {
+        let it = arr
+        loop {
+            match it.next_elem()? {
+                .Some(el) => {
+                    let text: str = el.opt_str("description")? ?? el.opt_str("type")? ?? ""
+                    if text.len() > 0 {
+                        promotions.push(text)
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+
+    let image: Option<str> = Option.None
+    if c.opt_field("image")? is .Some(img) {
+        image = img.opt_str("src")?
+    }
+    if image is .None && c.opt_field("imagePaths")? is .Some(paths) {
+        let it = paths
+        if it.next_elem()? is .Some(first) {
+            image = Option.Some(first.as_str()?)
+        }
+    }
+
+    ProductOut {
+        product_id,
+        retailer_product_id: c.opt_str("retailerProductId")?,
+        name: c.opt_str("name")?,
+        brand: c.opt_str("brand")?,
+        pack_size: c.opt_str("packSizeDescription")?,
+        price: money_field(c, "price")?,
+        promo_price: money_field(c, "promoPrice")?,
+        unit_price: unit_price_from(c)?,
+        promotions,
+        available: c.opt_bool("available")? ?? true,
+        max_quantity_reached: c.opt_bool("maxQuantityReached")? ?? false,
+        quantity_in_basket: c.opt_u64("quantityInBasket")? ?? 0u64,
+        image,
+    }
+}
+
+priv fn parse_search(src: [u8], query: str, store_id: str, limit: u64) -> SearchOut fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let products: Vec<ProductOut> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+
+    if root.opt_field("productGroups")? is .Some(groups) {
+        let group_iter = groups
+        loop {
+            if products.len() >= limit {
+                break
+            }
+            match group_iter.next_elem()? {
+                .Some(group) => {
+                    let list: Option<std.json.Cursor> = group.opt_field("decoratedProducts")?
+                    if list is .None {
+                        list = group.opt_field("products")?
+                    }
+                    if list is .Some(items) {
+                        let item_iter = items
+                        loop {
+                            if products.len() >= limit {
+                                break
+                            }
+                            match item_iter.next_elem()? {
+                                .Some(el) => {
+                                    let product: ProductOut = product_from(el)?
+                                    if product.product_id.len() > 0 && !seen.contains(product.product_id.clone()) {
+                                        seen.push(product.product_id.clone())
+                                        products.push(move product)
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+
+    let next_token: Option<str> = Option.None
+    if root.opt_field("metadata")? is .Some(meta) {
+        next_token = meta.opt_str("nextPageToken")?
+    }
+
+    SearchOut {
+        query: query.clone(),
+        store_id: store_id.clone(),
+        count: products.len(),
+        products,
+        next_page_token: next_token,
+    }
+}
+
+pub fn search_products(query: str, limit: u64, page_token: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let trimmed: str = query.trim().clone()
+    if trimmed.len() == 0 {
+        fail Error { message: "query must not be empty" }
+    }
+    let session: Session = load_session()?
+    let lim: u64 = if limit < 1u64 { 1u64 } else if limit > 100u64 { 100u64 } else { limit }
+    let include_info: str = if page_token is .Some(_) { "false" } else { "true" }
+    let path: str = "/api/webproductpagews/v6/product-pages/search?q=${url_encode(trimmed)}&tag=web&maxPageSize=$lim&maxProductsToDecorate=$lim&includeAdditionalPageInfo=$include_info"
+    if page_token is .Some(token) {
+        path.push("&pageToken=")
+        path.push(url_encode(token))
+    }
+    let text: str = api_get(session, path)?
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let parsed: SearchOut = try {
+        parse_search(src.view_of(), trimmed, session.store_id, lim)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Product search returned unexpected JSON" },
+    }
+    std.json.encode(parsed)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DeliveryOut {
+    delivery_method: Option<str>,
+    delivery_type: Option<str>,
+    slot_id: Option<str>,
+    start: Option<str>,
+    end: Option<str>,
+    expiry: Option<str>,
+    time_zone: Option<str>,
+    address: Option<str>,
+    destination_id: Option<str>,
+    region_id: Option<str>,
+}
+
+priv struct CartItemRaw {
+    product_id: str,
+    quantity: u64,
+    max_quantity_reached: bool,
+    price: Option<str>,
+    line_total: Option<str>,
+}
+
+priv struct CartData {
+    cart_id: Option<str>,
+    cart_status: Option<str>,
+    order_id: Option<str>,
+    can_checkout: bool,
+    basket_above_threshold: bool,
+    checkout_restrictions: Vec<str>,
+    shipping_group_type: Option<str>,
+    shipping_group_type_display_name: Option<str>,
+    minimum_checkout_threshold: Option<str>,
+    region_id: Option<str>,
+    destination_id: Option<str>,
+    delivery: Option<DeliveryOut>,
+    items: Vec<CartItemRaw>,
+    totals_items: Option<str>,
+    totals_charges: Option<str>,
+    totals_savings: Option<str>,
+    totals_vouchers: Option<str>,
+    totals_total: Option<str>,
+    totals_remaining: Option<str>,
+    paid_by_loyalty: Option<str>,
+    remaining_payment: Option<str>,
+    applied_payment_checks: Vec<str>,
+}
+
+priv fn parse_delivery(c: std.json.Cursor) -> DeliveryOut fails { std.json.Bad } {
+    let address: Option<str> = Option.None
+    let region_val: Option<str> = Option.None
+    if c.opt_field("addressDetails")? is .Some(ad) {
+        address = ad.opt_str("displayAddress")?
+        region_val = ad.opt_str("regionId")?
+    }
+    DeliveryOut {
+        delivery_method: c.opt_str("deliveryMethod")?,
+        delivery_type: c.opt_str("deliveryType")?,
+        slot_id: c.opt_str("slotId")?,
+        start: c.opt_str("startTime")?,
+        end: c.opt_str("endTime")?,
+        expiry: c.opt_str("expiryTime")?,
+        time_zone: c.opt_str("timeZoneId")?,
+        address,
+        destination_id: c.opt_str("deliveryDestinationId")?,
+        region_id: region_val,
+    }
+}
+
+priv fn parse_cart_items(c: std.json.Cursor, key: str) -> Vec<CartItemRaw> fails { std.json.Bad } {
+    let out: Vec<CartItemRaw> = Vec.new()
+    if c.opt_field(key)? is .Some(arr) {
+        let it = arr
+        loop {
+            match it.next_elem()? {
+                .Some(el) => {
+                    let pid: str = el.opt_str("productId")? ?? ""
+                    if pid.len() > 0 {
+                        let quantity: u64 = el.opt_u64("quantity")? ?? 0u64
+                        let maxed: bool = el.opt_bool("maxQuantityReached")? ?? false
+                        let price: Option<str> = money_field(el, "finalPrice")?
+                        if price is .None {
+                            price = money_field(el, "price")?
+                        }
+                        let line_total: Option<str> = Option.None
+                        if el.opt_field("totalPrices")? is .Some(tp) {
+                            line_total = money_field(tp, "finalPrice")?
+                        }
+                        out.push(CartItemRaw { product_id: pid, quantity, max_quantity_reached: maxed, price, line_total })
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_applied_checks(root: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = Vec.new()
+    if root.opt_field("appliedPaymentChecks")? is .Some(arr) {
+        let it = arr
+        loop {
+            match it.next_elem()? {
+                .Some(el) => {
+                    match el.kind()? {
+                        .Str => out.push(el.as_str()?),
+                        .Object => {
+                            if el.opt_str("paymentCheckId")? is .Some(id) {
+                                out.push(id)
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_cart(src: [u8]) -> CartData fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let cart_id: Option<str> = root.opt_str("cartId")?
+    let cart_status: Option<str> = root.opt_str("cartStatus")?
+    let order_id: Option<str> = Option.None
+    let can_checkout: bool = false
+    let basket_above_threshold: bool = false
+    let restrictions: Vec<str> = Vec.new()
+    let shipping_group_type: Option<str> = Option.None
+    let shipping_group_type_display_name: Option<str> = Option.None
+    let minimum_checkout_threshold: Option<str> = Option.None
+    let delivery: Option<DeliveryOut> = Option.None
+
+    if root.opt_field("activeCheckoutGroup")? is .Some(group) {
+        can_checkout = group.opt_bool("canCheckout")? ?? false
+        basket_above_threshold = group.opt_bool("basketAboveThreshold")? ?? false
+        restrictions = string_array(group, "checkoutRestrictions")?
+        shipping_group_type = group.opt_str("shippingGroupType")?
+        shipping_group_type_display_name = group.opt_str("shippingGroupTypeDisplayName")?
+        minimum_checkout_threshold = money_field(group, "minimumCheckoutThreshold")?
+        order_id = group.opt_str("orderId")?
+        if group.opt_field("delivery")? is .Some(d) {
+            delivery = Option.Some(parse_delivery(d)?)
+        }
+    }
+    if order_id is .None {
+        order_id = root.opt_str("orderId")?
+    }
+
+    let totals_items: Option<str> = Option.None
+    let totals_charges: Option<str> = Option.None
+    let totals_savings: Option<str> = Option.None
+    let totals_vouchers: Option<str> = Option.None
+    let totals_total: Option<str> = Option.None
+    let totals_remaining: Option<str> = Option.None
+    let paid_by_loyalty: Option<str> = Option.None
+    let remaining_payment: Option<str> = Option.None
+    if root.opt_field("totals")? is .Some(totals) {
+        totals_items = money_field(totals, "itemPriceAfterPromos")?
+        totals_charges = money_field(totals, "chargesPrice")?
+        totals_savings = money_field(totals, "savingsPrice")?
+        totals_vouchers = money_field(totals, "vouchersSavingsPrice")?
+        totals_total = money_field(totals, "totalPrice")?
+        totals_remaining = money_field(totals, "remainingAmountToMinimumCheckoutThreshold")?
+        if totals.opt_field("paymentSplit")? is .Some(split) {
+            paid_by_loyalty = money_field(split, "paidByLoyalty")?
+            remaining_payment = money_field(split, "remainingPayment")?
+        }
+    }
+
+    CartData {
+        cart_id,
+        cart_status,
+        order_id,
+        can_checkout,
+        basket_above_threshold,
+        checkout_restrictions: restrictions,
+        shipping_group_type,
+        shipping_group_type_display_name,
+        minimum_checkout_threshold,
+        region_id: root.opt_str("regionId")?,
+        destination_id: root.opt_str("deliveryDestinationId")?,
+        delivery,
+        items: parse_cart_items(root, "items")?,
+        totals_items,
+        totals_charges,
+        totals_savings,
+        totals_vouchers,
+        totals_total,
+        totals_remaining,
+        paid_by_loyalty,
+        remaining_payment,
+        applied_payment_checks: parse_applied_checks(root)?,
+    }
+}
+
+priv fn decode_cart(text: str, what: str) -> CartData fails { Error } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let parsed: CartData = try {
+        parse_cart(src.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "$what returned unexpected JSON" },
+    }
+    parsed
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CartTotalsOut {
+    items: Option<str>,
+    savings: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CartItemOut {
+    product_id: str,
+    name: Option<str>,
+    brand: Option<str>,
+    pack_size: Option<str>,
+    quantity: u64,
+    max_quantity_reached: bool,
+    available: bool,
+    price: Option<str>,
+    line_total: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CartOut {
+    store_id: str,
+    cart_id: Option<str>,
+    cart_status: Option<str>,
+    order_id: Option<str>,
+    can_checkout: bool,
+    basket_above_threshold: bool,
+    checkout_restrictions: Vec<str>,
+    shipping_group_type: Option<str>,
+    minimum_checkout_threshold: Option<str>,
+    delivery: Option<DeliveryOut>,
+    item_count: u64,
+    totals: CartTotalsOut,
+    items: Vec<CartItemOut>,
+}
+
+priv struct DecoProduct {
+    product_id: str,
+    name: Option<str>,
+    brand: Option<str>,
+    pack_size: Option<str>,
+    available: bool,
+}
+
+priv fn decode_decoration(text: str) -> Vec<DecoProduct> fails { Error } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let out: Vec<DecoProduct> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        let list: Vec<DecoProduct> = Vec.new()
+        if root.opt_field("products")? is .Some(arr) {
+            let it = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(el) => {
+                        let pid: str = el.opt_str("productId")? ?? ""
+                        if pid.len() > 0 {
+                            list.push(DecoProduct {
+                                product_id: pid,
+                                name: el.opt_str("name")?,
+                                brand: el.opt_str("brand")?,
+                                pack_size: el.opt_str("packSizeDescription")?,
+                                available: el.opt_bool("available")? ?? true,
+                            })
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        }
+        list
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Product decoration returned unexpected JSON" },
+    }
+    out
+}
+
+priv struct CartView {
+    data: CartData,
+    items: Vec<CartItemOut>,
+    item_count: u64,
+}
+
+priv fn cart_view(session: Session) -> CartView needs { http.Client } fails { Error } {
+    let cart_text: str = api_get(session, "/api/cart/v1/carts/active")?
+    let cart: CartData = decode_cart(cart_text, "Cart")?
+
+    let ids: Vec<str> = Vec.new()
+    for item in cart.items {
+        if item.product_id.len() > 0 {
+            ids.push(item.product_id.clone())
+        }
+    }
+    let decorated: Vec<DecoProduct> = Vec.new()
+    if ids.len() > 0 {
+        let attempt: bool = try {
+            let csrf: str = fetch_csrf(session)?
+            let body: str = std.json.encode(ids.clone())
+            let resp: str = api_send(session, "PUT", "/api/webproductpagews/v6/products", Option.Some(body), "application/json; charset=utf-8", csrf)?
+            decorated = decode_decoration(resp)?
+            true
+        } catch {
+            Error { .. } => false,
+        }
+        let _ = attempt
+    }
+
+    let items: Vec<CartItemOut> = Vec.new()
+    let item_count: u64 = 0u64
+    for raw in cart.items {
+        item_count = item_count + raw.quantity
+        let name: Option<str> = Option.None
+        let brand: Option<str> = Option.None
+        let pack_size: Option<str> = Option.None
+        let available: bool = true
+        for d in decorated {
+            if d.product_id == raw.product_id {
+                name = d.name.clone()
+                brand = d.brand.clone()
+                pack_size = d.pack_size.clone()
+                available = d.available
+            }
+        }
+        items.push(CartItemOut {
+            product_id: raw.product_id.clone(),
+            name,
+            brand,
+            pack_size,
+            quantity: raw.quantity,
+            max_quantity_reached: raw.max_quantity_reached,
+            available,
+            price: raw.price.clone(),
+            line_total: raw.line_total.clone(),
+        })
+    }
+
+    CartView { data: cart, items, item_count }
+}
+
+pub fn get_cart() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let session: Session = load_session()?
+    let view: CartView = cart_view(session)?
+    let out = CartOut {
+        store_id: session.store_id,
+        cart_id: view.data.cart_id,
+        cart_status: view.data.cart_status,
+        order_id: view.data.order_id,
+        can_checkout: view.data.can_checkout,
+        basket_above_threshold: view.data.basket_above_threshold,
+        checkout_restrictions: view.data.checkout_restrictions,
+        shipping_group_type: view.data.shipping_group_type,
+        minimum_checkout_threshold: view.data.minimum_checkout_threshold,
+        delivery: view.data.delivery,
+        item_count: view.item_count,
+        totals: CartTotalsOut { items: view.data.totals_items, savings: view.data.totals_savings },
+        items: view.items,
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct QuantityUpdate {
+    product_id: str,
+    quantity: i64,
+}
+
+priv struct MutationFields {
+    limited_items: Option<std.json.Value>,
+    unavailable_data: Option<std.json.Value>,
+    pricing_notifications: Option<std.json.Value>,
+    limited_promotion_ids: Option<std.json.Value>,
+}
+
+priv fn empty_mutation_fields() -> MutationFields {
+    MutationFields {
+        limited_items: Option.None,
+        unavailable_data: Option.None,
+        pricing_notifications: Option.None,
+        limited_promotion_ids: Option.None,
+    }
+}
+
+priv fn mutation_value(root: std.json.Cursor, key: str) -> Option<std.json.Value> fails { std.json.Bad } {
+    if root.opt_field(key)? is .Some(field) {
+        return Option.Some(field.decode<std.json.Value>()?)
+    }
+    Option.None
+}
+
+priv fn parse_mutation_fields(text: str) -> MutationFields fails { Error } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        MutationFields {
+            limited_items: mutation_value(root, "limitedItems")?,
+            unavailable_data: mutation_value(root, "unavailableData")?,
+            pricing_notifications: mutation_value(root, "pricingNotifications")?,
+            limited_promotion_ids: mutation_value(root, "limitedPromotionIds")?,
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Cart mutation returned unexpected JSON" },
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AddToCartOut {
+    product_id: str,
+    name: Option<str>,
+    delta: i64,
+    quantity: u64,
+    limited_items: Option<std.json.Value>,
+    unavailable_data: Option<std.json.Value>,
+    pricing_notifications: Option<std.json.Value>,
+    limited_promotion_ids: Option<std.json.Value>,
+    item_count: u64,
+    totals: CartTotalsOut,
+    can_checkout: bool,
+    checkout_restrictions: Vec<str>,
+    delivery: Option<DeliveryOut>,
+}
+
+pub fn add_to_cart(product_id: str, quantity: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let id: str = product_id.trim().clone()
+    if id.len() == 0 {
+        fail Error { message: "productId is required" }
+    }
+    if quantity < 1u64 {
+        fail Error { message: "quantity must be a positive integer" }
+    }
+    let session: Session = load_session()?
+    let updates: Vec<QuantityUpdate> = Vec.new()
+    updates.push(QuantityUpdate { product_id: id.clone(), quantity: quantity.to_i64() })
+    let body: str = std.json.encode(updates)
+    let csrf: str = fetch_csrf(session)?
+    let resp: str = api_send(session, "POST", "/api/cart/v1/carts/active/apply-quantity", Option.Some(body), "application/json; charset=utf-8", csrf)?
+    let fields: MutationFields = try { parse_mutation_fields(resp)? } catch { Error { .. } => empty_mutation_fields() }
+    let view: CartView = cart_view(session)?
+    let name: Option<str> = Option.None
+    let current_quantity: u64 = 0u64
+    for item in view.items {
+        if item.product_id == id {
+            name = item.name.clone()
+            current_quantity = item.quantity
+        }
+    }
+    let out = AddToCartOut {
+        product_id: id,
+        name,
+        delta: quantity.to_i64(),
+        quantity: current_quantity,
+        limited_items: fields.limited_items,
+        unavailable_data: fields.unavailable_data,
+        pricing_notifications: fields.pricing_notifications,
+        limited_promotion_ids: fields.limited_promotion_ids,
+        item_count: view.item_count,
+        totals: CartTotalsOut { items: view.data.totals_items, savings: view.data.totals_savings },
+        can_checkout: view.data.can_checkout,
+        checkout_restrictions: view.data.checkout_restrictions,
+        delivery: view.data.delivery,
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SetCartQuantityOut {
+    changed: bool,
+    product_id: str,
+    name: Option<str>,
+    previous_quantity: u64,
+    requested_quantity: u64,
+    delta: i64,
+    quantity: u64,
+    limited_items: Option<std.json.Value>,
+    unavailable_data: Option<std.json.Value>,
+    pricing_notifications: Option<std.json.Value>,
+    limited_promotion_ids: Option<std.json.Value>,
+    item_count: u64,
+    totals: CartTotalsOut,
+    can_checkout: bool,
+    checkout_restrictions: Vec<str>,
+    delivery: Option<DeliveryOut>,
+}
+
+pub fn set_cart_quantity(product_id: str, quantity: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let id: str = product_id.trim().clone()
+    if id.len() == 0 {
+        fail Error { message: "productId is required" }
+    }
+    let session: Session = load_session()?
+    let cart_text: str = api_get(session, "/api/cart/v1/carts/active")?
+    let cart: CartData = decode_cart(cart_text, "Cart")?
+    let current: u64 = 0u64
+    for item in cart.items {
+        if item.product_id == id {
+            current = item.quantity
+        }
+    }
+    let delta_i64: i64 = quantity.to_i64() - current.to_i64()
+    let fields: MutationFields = empty_mutation_fields()
+    let changed: bool = delta_i64 != 0i64
+    if changed {
+        let updates: Vec<QuantityUpdate> = Vec.new()
+        updates.push(QuantityUpdate { product_id: id.clone(), quantity: delta_i64 })
+        let body: str = std.json.encode(updates)
+        let csrf: str = fetch_csrf(session)?
+        let resp: str = api_send(session, "POST", "/api/cart/v1/carts/active/apply-quantity", Option.Some(body), "application/json; charset=utf-8", csrf)?
+        fields = try { parse_mutation_fields(resp)? } catch { Error { .. } => empty_mutation_fields() }
+    }
+    let view: CartView = cart_view(session)?
+    let name: Option<str> = Option.None
+    let resulting_quantity: u64 = 0u64
+    for item in view.items {
+        if item.product_id == id {
+            name = item.name.clone()
+            resulting_quantity = item.quantity
+        }
+    }
+    let out = SetCartQuantityOut {
+        changed,
+        product_id: id,
+        name,
+        previous_quantity: current,
+        requested_quantity: quantity,
+        delta: delta_i64,
+        quantity: resulting_quantity,
+        limited_items: fields.limited_items,
+        unavailable_data: fields.unavailable_data,
+        pricing_notifications: fields.pricing_notifications,
+        limited_promotion_ids: fields.limited_promotion_ids,
+        item_count: view.item_count,
+        totals: CartTotalsOut { items: view.data.totals_items, savings: view.data.totals_savings },
+        can_checkout: view.data.can_checkout,
+        checkout_restrictions: view.data.checkout_restrictions,
+        delivery: view.data.delivery,
+    }
+    std.json.encode(out)
+}
+
+pub fn remove_from_cart(product_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    set_cart_quantity(product_id, 0u64)?
+}
+
+priv fn clone_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => Option.Some(v.clone()),
+        .None => Option.None,
+    }
+}
+
+priv fn or_opt(first: Option<str>, second: Option<str>) -> Option<str> {
+    match first {
+        .Some(v) => Option.Some(v.clone()),
+        .None => second,
+    }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(s.trim().clone())?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    parsed
+}
+
+priv fn rfc3339_epoch_secs(s: str) -> Option<i64> {
+    let text: str = s.trim().clone()
+    if text.len() < 20u64 {
+        return Option.None
+    }
+    let year = parse_u64_opt(text[0..4].clone())?
+    let month = parse_u64_opt(text[5..7].clone())?
+    let day = parse_u64_opt(text[8..10].clone())?
+    let hour = parse_u64_opt(text[11..13].clone())?
+    let minute = parse_u64_opt(text[14..16].clone())?
+    let second = parse_u64_opt(text[17..19].clone())?
+    let date_opt: Option<std.time.Date> = try {
+        Option.Some(std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let .Some(date) = date_opt else {
+        return Option.None
+    }
+    let offset: i64 = 0i64
+    if text.ends_with("Z") || text.ends_with("z") {
+        offset = 0i64
+    } else if find_opt(text, "+", 19u64) is .Some(p) {
+        let hh = parse_u64_opt(text[p + 1u64..p + 3u64].clone())?
+        let mm = parse_u64_opt(text[p + 4u64..p + 6u64].clone())?
+        offset = (hh * 3600u64 + mm * 60u64).to_i64()
+    } else if find_opt(text, "-", 19u64) is .Some(p) {
+        let hh = parse_u64_opt(text[p + 1u64..p + 3u64].clone())?
+        let mm = parse_u64_opt(text[p + 4u64..p + 6u64].clone())?
+        offset = -(hh * 3600u64 + mm * 60u64).to_i64()
+    }
+    let secs: i64 = std.time.days_from_civil(date) * 86400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64() - offset
+    Option.Some(secs)
+}
+
+priv fn slot_is_expired(expiry: Option<str>) -> bool needs { std.sys.Clock } {
+    if expiry is .Some(value) {
+        if rfc3339_epoch_secs(value) is .Some(expiry_secs) {
+            let now_secs: i64 = std.time.wall_ns() / 1_000_000_000i64
+            return expiry_secs < now_secs
+        }
+    }
+    false
+}
+
+priv fn cart_item_count(items: Vec<CartItemRaw>) -> u64 {
+    let total: u64 = 0u64
+    for item in items {
+        total = total + item.quantity
+    }
+    total
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CheckoutTotalsOut {
+    items: Option<str>,
+    charges: Option<str>,
+    savings: Option<str>,
+    vouchers_savings: Option<str>,
+    total: Option<str>,
+    remaining_to_minimum: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PaymentSplitOut {
+    paid_by_loyalty: Option<str>,
+    remaining: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CheckoutSummaryOut {
+    store_id: str,
+    cart_id: Option<str>,
+    cart_status: Option<str>,
+    order_id: Option<str>,
+    can_checkout: bool,
+    basket_above_threshold: bool,
+    checkout_restrictions: Vec<str>,
+    shipping_group_type: Option<str>,
+    shipping_group_type_display_name: Option<str>,
+    minimum_checkout_threshold: Option<str>,
+    delivery: Option<DeliveryOut>,
+    slot_expired: bool,
+    item_count: u64,
+    totals: CheckoutTotalsOut,
+    payment_split: PaymentSplitOut,
+    applied_payment_checks: Vec<str>,
+}
+
+priv fn checkout_summary_for(session: Session) -> CheckoutSummaryOut needs { http.Client, std.sys.Clock } fails { Error } {
+    let text: str = api_get(session, "/api/cart/v1/carts/active/checkout-summary")?
+    let data: CartData = decode_cart(text, "Checkout summary")?
+    let item_count: u64 = cart_item_count(data.items)
+    let expired: bool = false
+    if data.delivery is .Some(d) {
+        expired = slot_is_expired(d.expiry)
+    }
+    CheckoutSummaryOut {
+        store_id: session.store_id.clone(),
+        cart_id: data.cart_id,
+        cart_status: data.cart_status,
+        order_id: data.order_id,
+        can_checkout: data.can_checkout,
+        basket_above_threshold: data.basket_above_threshold,
+        checkout_restrictions: data.checkout_restrictions,
+        shipping_group_type: data.shipping_group_type,
+        shipping_group_type_display_name: data.shipping_group_type_display_name,
+        minimum_checkout_threshold: data.minimum_checkout_threshold,
+        delivery: data.delivery,
+        slot_expired: expired,
+        item_count,
+        totals: CheckoutTotalsOut {
+            items: data.totals_items,
+            charges: data.totals_charges,
+            savings: data.totals_savings,
+            vouchers_savings: data.totals_vouchers,
+            total: data.totals_total,
+            remaining_to_minimum: data.totals_remaining,
+        },
+        payment_split: PaymentSplitOut {
+            paid_by_loyalty: data.paid_by_loyalty,
+            remaining: data.remaining_payment,
+        },
+        applied_payment_checks: data.applied_payment_checks,
+    }
+}
+
+pub fn get_checkout_summary() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let session: Session = load_session()?
+    let out: CheckoutSummaryOut = checkout_summary_for(session)?
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SlotOut {
+    slot_id: str,
+    date: Option<str>,
+    start: Option<str>,
+    end: Option<str>,
+    attributes: Vec<str>,
+    badges: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SlotsOut {
+    store_id: str,
+    time_zone_id: Option<str>,
+    current: Option<DeliveryOut>,
+    minimum_order: Option<str>,
+    delivery_price_modification_levels: Option<std.json.Value>,
+    count: u64,
+    slots: Vec<SlotOut>,
+}
+
+priv struct SlotsData {
+    time_zone_id: Option<str>,
+    minimum_order: Option<str>,
+    delivery_price_modification_levels: Option<std.json.Value>,
+    slots: Vec<SlotOut>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SlotsRequest {
+    delivery_destination_id: str,
+    region_id: str,
+    display_configuration: str,
+    @std.Json(omit_empty: true)
+    shipping_group_type: Option<str>,
+    number_of_days: u64,
+}
+
+priv fn cart_destination(cart: CartData) -> Option<str> {
+    if cart.destination_id is .Some(value) {
+        return Option.Some(value.clone())
+    }
+    if cart.delivery is .Some(d) {
+        if d.destination_id is .Some(value) {
+            return Option.Some(value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn cart_region(cart: CartData) -> Option<str> {
+    if cart.region_id is .Some(value) {
+        return Option.Some(value.clone())
+    }
+    if cart.delivery is .Some(d) {
+        if d.region_id is .Some(value) {
+            return Option.Some(value.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn parse_slots_response(src: [u8], include_unavailable: bool) -> SlotsData fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let slots: Vec<SlotOut> = Vec.new()
+    if root.opt_field("carriers")? is .Some(carriers) {
+        let carrier_it = carriers
+        loop {
+            match carrier_it.next_elem()? {
+                .Some(carrier) => {
+                    if carrier.opt_field("gridSlots")? is .Some(grid) {
+                        let day_it = grid
+                        loop {
+                            match day_it.next_elem()? {
+                                .Some(day_obj) => {
+                                    let day: Option<str> = day_obj.opt_str("day")?
+                                    if day_obj.opt_field("slots")? is .Some(slots_arr) {
+                                        let slot_it = slots_arr
+                                        loop {
+                                            match slot_it.next_elem()? {
+                                                .Some(slot) => {
+                                                    let slot_id: str = slot.opt_str("slotId")? ?? ""
+                                                    let attributes: Vec<str> = string_array(slot, "attributes")?
+                                                    if slot_id.len() > 0 && (include_unavailable || attributes.contains("AVAILABLE")) {
+                                                        let start: Option<str> = Option.None
+                                                        let end: Option<str> = Option.None
+                                                        if slot.opt_field("slotWindow")? is .Some(window) {
+                                                            start = window.opt_str("startTime")?
+                                                            end = window.opt_str("endTime")?
+                                                        }
+                                                        let badges: Vec<std.json.Value> = Vec.new()
+                                                        if slot.opt_field("badges")? is .Some(arr) {
+                                                            let bit = arr
+                                                            loop {
+                                                                match bit.next_elem()? {
+                                                                    .Some(b) => badges.push(b.decode<std.json.Value>()?),
+                                                                    .None => break,
+                                                                }
+                                                            }
+                                                        }
+                                                        slots.push(SlotOut { slot_id, date: day.clone(), start, end, attributes, badges })
+                                                    }
+                                                },
+                                                .None => break,
+                                            }
+                                        }
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    SlotsData {
+        time_zone_id: root.opt_str("timeZoneId")?,
+        minimum_order: money_field(root, "minimumOrderValue")?,
+        delivery_price_modification_levels: mutation_value(root, "deliveryPriceModificationLevels")?,
+        slots,
+    }
+}
+
+priv fn fetch_slots(session: Session, destination: str, region_id: str, shipping_group_type: Option<str>, number_of_days: u64, include_unavailable: bool) -> SlotsData needs { http.Client } fails { Error } {
+    let days: u64 = if number_of_days < 1u64 { 1u64 } else if number_of_days > 21u64 { 21u64 } else { number_of_days }
+    let req = SlotsRequest {
+        delivery_destination_id: destination.clone(),
+        region_id: region_id.clone(),
+        display_configuration: "DELIVERY_METHOD",
+        shipping_group_type: clone_opt_str(shipping_group_type),
+        number_of_days: days,
+    }
+    let body: str = std.json.encode(req)
+    let csrf: str = fetch_csrf(session)?
+    let resp: str = api_send(session, "POST", "/api/ecomslots/v2/slots", Option.Some(body), "application/json; charset=utf-8", csrf)?
+    let src: Vec<u8> = std.bytes.of_str(resp)
+    let parsed: SlotsData = try {
+        parse_slots_response(src.view_of(), include_unavailable)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Delivery slots returned unexpected JSON" },
+    }
+    parsed
+}
+
+priv fn slots_for(session: Session, number_of_days: u64, include_unavailable: bool) -> SlotsOut needs { http.Client } fails { Error } {
+    let cart_text: str = api_get(session, "/api/cart/v1/carts/active")?
+    let cart: CartData = decode_cart(cart_text, "Cart")?
+    let destination: Option<str> = cart_destination(cart)
+    if destination is .None {
+        fail Error { message: "The active cart has no delivery destination; cannot list delivery slots." }
+    }
+    let .Some(dest) = destination else {
+        fail Error { message: "The active cart has no delivery destination; cannot list delivery slots." }
+    }
+    let region_id: str = cart_region(cart) ?? ""
+    let data: SlotsData = fetch_slots(session, dest, region_id, clone_opt_str(cart.shipping_group_type), number_of_days, include_unavailable)?
+    SlotsOut {
+        store_id: session.store_id.clone(),
+        time_zone_id: data.time_zone_id,
+        current: cart.delivery,
+        minimum_order: data.minimum_order,
+        delivery_price_modification_levels: data.delivery_price_modification_levels,
+        count: data.slots.len(),
+        slots: data.slots,
+    }
+}
+
+pub fn list_slots(number_of_days: u64, include_unavailable: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let session: Session = load_session()?
+    let out: SlotsOut = slots_for(session, number_of_days, include_unavailable)?
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SlotReservationReq {
+    region_id: str,
+    slot_id: str,
+    delivery_destination_id: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SlotConfirmReq {
+    @std.Json(omit_empty: true)
+    draft_basket_id: Option<str>,
+    shipping_group_type: str,
+    delivery_destination_id: str,
+    region_id: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CheckoutStartReq {
+    shipping_group_type: str,
+}
+
+priv struct ReservationInfo {
+    slot_id: Option<str>,
+    start: Option<str>,
+    end: Option<str>,
+    expiry: Option<str>,
+    draft_basket_id: Option<str>,
+    limited_products: u64,
+}
+
+priv fn parse_reservation(text: str) -> ReservationInfo fails { Error } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let parsed: ReservationInfo = try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        let base: std.json.Cursor = if root.opt_field("slot")? is .Some(_) {
+            root
+        } else if root.opt_field("responseData")? is .Some(rd) {
+            rd
+        } else {
+            root
+        }
+        let slot_node: std.json.Cursor = base
+        if base.opt_field("slot")? is .Some(s) {
+            slot_node = s
+        }
+        let start: Option<str> = Option.None
+        let end: Option<str> = Option.None
+        if slot_node.opt_field("slotWindow")? is .Some(window) {
+            start = window.opt_str("startTime")?
+            end = window.opt_str("endTime")?
+        }
+        let draft_basket_id: Option<str> = Option.None
+        let limited_products: u64 = 0u64
+        if base.opt_field("confirmationData")? is .Some(confirmation) {
+            draft_basket_id = confirmation.opt_str("draftBasketId")?
+            if confirmation.opt_field("limitedProducts")? is .Some(arr) {
+                let it = arr
+                loop {
+                    match it.next_elem()? {
+                        .Some(_) => limited_products = limited_products + 1u64,
+                        .None => break,
+                    }
+                }
+            }
+        }
+        ReservationInfo {
+            slot_id: slot_node.opt_str("slotId")?,
+            start,
+            end,
+            expiry: slot_node.opt_str("expiryTime")?,
+            draft_basket_id,
+            limited_products,
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Slot reservation returned unexpected JSON" },
+    }
+    parsed
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ReservedOut {
+    slot_id: str,
+    start: Option<str>,
+    end: Option<str>,
+    expiry: Option<str>,
+    limited_products: u64,
+    draft_basket: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SelectSlotOut {
+    store_id: str,
+    reserved: ReservedOut,
+    delivery: Option<DeliveryOut>,
+    can_checkout: bool,
+    checkout_restrictions: Vec<str>,
+    item_count: u64,
+    totals: CartTotalsOut,
+}
+
+pub fn select_slot(slot_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let id: str = slot_id.trim().clone()
+    if id.len() == 0 {
+        fail Error { message: "slotId is required" }
+    }
+    let session: Session = load_session()?
+    let cart_text: str = api_get(session, "/api/cart/v1/carts/active")?
+    let cart: CartData = decode_cart(cart_text, "Cart")?
+    let destination_opt: Option<str> = cart_destination(cart)
+    if destination_opt is .None {
+        fail Error { message: "The active cart has no delivery destination." }
+    }
+    let .Some(destination) = destination_opt else {
+        fail Error { message: "The active cart has no delivery destination." }
+    }
+    let region_id: str = cart_region(cart) ?? ""
+    let shipping: Option<str> = clone_opt_str(cart.shipping_group_type)
+    if shipping is .None {
+        fail Error { message: "The active cart has no shippingGroupType." }
+    }
+    let .Some(shipping_type) = shipping else {
+        fail Error { message: "The active cart has no shippingGroupType." }
+    }
+
+    let listing: SlotsData = fetch_slots(session, destination, region_id, Option.Some(shipping_type.clone()), 7u64, true)?
+    let chosen: bool = false
+    let chosen_start: Option<str> = Option.None
+    let chosen_end: Option<str> = Option.None
+    for slot in listing.slots {
+        if slot.slot_id == id {
+            chosen = true
+            chosen_start = slot.start.clone()
+            chosen_end = slot.end.clone()
+            if !slot.attributes.contains("AVAILABLE") {
+                fail Error { message: "Slot $id is not AVAILABLE." }
+            }
+        }
+    }
+    if !chosen {
+        fail Error { message: "Slot $id was not returned by the slot listing; call ica_list_delivery_slots first." }
+    }
+
+    let csrf: str = fetch_csrf(session)?
+    let reservation_req = SlotReservationReq {
+        region_id: region_id.clone(),
+        slot_id: id.clone(),
+        delivery_destination_id: destination.clone(),
+    }
+    let reservation_body: str = std.json.encode(reservation_req)
+    let reservation_text: str = api_send(session, "POST", "/api/ecomslots/v1/slots/reservation", Option.Some(reservation_body), "application/json; charset=utf-8", csrf)?
+    let reservation: ReservationInfo = parse_reservation(reservation_text)?
+
+    let confirm_req = SlotConfirmReq {
+        draft_basket_id: clone_opt_str(reservation.draft_basket_id),
+        shipping_group_type: shipping_type.clone(),
+        delivery_destination_id: destination.clone(),
+        region_id: region_id.clone(),
+    }
+    let confirm_body: str = std.json.encode(confirm_req)
+    let _ = api_send(session, "PUT", "/api/ecomslots/v1/slots/confirm", Option.Some(confirm_body), "application/json; charset=utf-8", csrf)?
+
+    let refreshed_text: str = api_get(session, "/api/cart/v1/carts/active")?
+    let refreshed: CartData = decode_cart(refreshed_text, "Cart")?
+    let needs_start: bool = !refreshed.can_checkout && (refreshed.delivery is .None || refreshed.checkout_restrictions.contains("MISSING_SLOT") || refreshed.checkout_restrictions.contains("INVALID_SLOT"))
+    if needs_start {
+        let start_req = CheckoutStartReq { shipping_group_type: shipping_type.clone() }
+        let start_body: str = std.json.encode(start_req)
+        let ok: bool = try {
+            let _ = api_send(session, "POST", "/api/cart/v1/carts/active/checkout-start", Option.Some(start_body), "application/json; charset=utf-8", csrf)?
+            true
+        } catch {
+            Error { .. } => false,
+        }
+        let _ = ok
+        refreshed_text = api_get(session, "/api/cart/v1/carts/active")?
+        refreshed = decode_cart(refreshed_text, "Cart")?
+    }
+
+    let item_count: u64 = cart_item_count(refreshed.items)
+    let slot_id_final: str = reservation.slot_id ?? id.clone()
+    let out = SelectSlotOut {
+        store_id: session.store_id,
+        reserved: ReservedOut {
+            slot_id: slot_id_final,
+            start: or_opt(reservation.start, chosen_start),
+            end: or_opt(reservation.end, chosen_end),
+            expiry: reservation.expiry,
+            limited_products: reservation.limited_products,
+            draft_basket: reservation.draft_basket_id is .Some(_),
+        },
+        delivery: refreshed.delivery,
+        can_checkout: refreshed.can_checkout,
+        checkout_restrictions: refreshed.checkout_restrictions,
+        item_count,
+        totals: CartTotalsOut { items: refreshed.totals_items, savings: refreshed.totals_savings },
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PaymentGroupOut {
+    name: str,
+    available: bool,
+    displayable: bool,
+    applicable_type: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CheckoutPaymentOut {
+    amount_paid_by_customer: str,
+    amount_to_be_charged: str,
+    amount_to_be_refunded: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WalletItemOut {
+    wallet_item_id: Option<str>,
+    is_default: bool,
+    expired: bool,
+    payment_method: Option<str>,
+    payment_method_group: Option<str>,
+    last_four_digits: Option<str>,
+    card_type: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PaymentCheckOut {
+    payment_check_id: Option<str>,
+    amount: Option<str>,
+    expiry_date: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PaymentOptionsOut {
+    store_id: str,
+    payment_method_groups: Vec<PaymentGroupOut>,
+    checkout_payment: Option<CheckoutPaymentOut>,
+    checkout_restrictions: Vec<str>,
+    wallet_items: Vec<WalletItemOut>,
+    payment_checks: Vec<PaymentCheckOut>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PaymentSummaryReq {
+    product_ids: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BasketTotalReq {
+    amount: str,
+    currency: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PaymentChecksReq {
+    @std.Json(omit_empty: true)
+    basket_total: Option<BasketTotalReq>,
+    @std.Json(omit_empty: true)
+    order_id: Option<str>,
+}
+
+priv struct PaymentSummaryParsed {
+    currency: str,
+    groups: Vec<PaymentGroupOut>,
+    checkout_payment: Option<CheckoutPaymentOut>,
+    restrictions: Vec<str>,
+}
+
+priv fn parse_payment_summary(src: [u8]) -> PaymentSummaryParsed fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let currency: str = root.opt_str("currency")? ?? "SEK"
+    let groups: Vec<PaymentGroupOut> = Vec.new()
+    if root.opt_field("paymentMethodGroups")? is .Some(arr) {
+        let it = arr
+        loop {
+            match it.next_elem()? {
+                .Some(g) => {
+                    groups.push(PaymentGroupOut {
+                        name: g.opt_str("name")? ?? "",
+                        available: g.opt_bool("available")? ?? true,
+                        displayable: g.opt_bool("displayable")? ?? true,
+                        applicable_type: g.opt_str("applicableType")?,
+                    })
+                },
+                .None => break,
+            }
+        }
+    }
+    let checkout_payment: Option<CheckoutPaymentOut> = Option.None
+    if root.opt_field("checkoutPayment")? is .Some(cp) {
+        let paid: str = cp.opt_str("amountPaidByCustomer")? ?? "0.00"
+        let charged: str = cp.opt_str("amountToBeCharged")? ?? "0.00"
+        let refunded: str = cp.opt_str("amountToBeRefunded")? ?? "0.00"
+        checkout_payment = Option.Some(CheckoutPaymentOut {
+            amount_paid_by_customer: "$paid $currency",
+            amount_to_be_charged: "$charged $currency",
+            amount_to_be_refunded: "$refunded $currency",
+        })
+    }
+    PaymentSummaryParsed {
+        currency: currency.clone(),
+        groups,
+        checkout_payment,
+        restrictions: string_array(root, "checkoutRestrictions")?,
+    }
+}
+
+priv fn parse_wallet_items(text: str) -> Vec<WalletItemOut> fails { Error } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let out: Vec<WalletItemOut> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        let items: Vec<WalletItemOut> = Vec.new()
+        let arr: Option<std.json.Cursor> = Option.None
+        if root.kind()? is .Array {
+            arr = Option.Some(root)
+        } else if root.opt_field("items")? is .Some(list) {
+            arr = Option.Some(list)
+        }
+        if arr is .Some(list) {
+            let it = list
+            loop {
+                match it.next_elem()? {
+                    .Some(item) => {
+                        let last_four: Option<str> = Option.None
+                        let card_type: Option<str> = Option.None
+                        if item.opt_field("details")? is .Some(details) {
+                            last_four = details.opt_str("lastFourDigits")?
+                            card_type = details.opt_str("cardTypeDisplayName")?
+                        }
+                        items.push(WalletItemOut {
+                            wallet_item_id: item.opt_str("walletItemId")?,
+                            is_default: item.opt_bool("isDefault")? ?? false,
+                            expired: item.opt_bool("expired")? ?? false,
+                            payment_method: item.opt_str("paymentMethod")?,
+                            payment_method_group: item.opt_str("paymentMethodGroup")?,
+                            last_four_digits: last_four,
+                            card_type,
+                        })
+                    },
+                    .None => break,
+                }
+            }
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Wallet items returned unexpected JSON" },
+    }
+    out
+}
+
+priv fn parse_payment_checks(text: str) -> Vec<PaymentCheckOut> fails { Error } {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let out: Vec<PaymentCheckOut> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        let items: Vec<PaymentCheckOut> = Vec.new()
+        if root.opt_field("availablePaymentChecks")? is .Some(arr) {
+            let it = arr
+            loop {
+                match it.next_elem()? {
+                    .Some(check) => {
+                        items.push(PaymentCheckOut {
+                            payment_check_id: check.opt_str("paymentCheckId")?,
+                            amount: money_field(check, "paymentCheckAmount")?,
+                            expiry_date: check.opt_str("expiryDate")?,
+                        })
+                    },
+                    .None => break,
+                }
+            }
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Payment checks returned unexpected JSON" },
+    }
+    out
+}
+
+priv fn split_money(text: str) -> (str, str) {
+    let parts: Vec<str> = text.trim().split(" ")
+    if parts.len() >= 2u64 {
+        return (parts[0].clone(), parts[1].clone())
+    }
+    if parts.len() == 1u64 {
+        return (parts[0].clone(), "SEK")
+    }
+    ("0.00", "SEK")
+}
+
+priv fn payment_options_for(session: Session) -> PaymentOptionsOut needs { http.Client } fails { Error } {
+    let cs_text: str = api_get(session, "/api/cart/v1/carts/active/checkout-summary")?
+    let cs: CartData = decode_cart(cs_text, "Checkout summary")?
+    let cart_text: str = api_get(session, "/api/cart/v1/carts/active")?
+    let cart: CartData = decode_cart(cart_text, "Cart")?
+
+    let product_ids: Vec<str> = Vec.new()
+    for item in cart.items {
+        if item.product_id.len() > 0 {
+            product_ids.push(item.product_id.clone())
+        }
+    }
+    let csrf: str = fetch_csrf(session)?
+    let summary_req = PaymentSummaryReq { product_ids: product_ids }
+    let summary_body: str = std.json.encode(summary_req)
+    let summary_text: str = api_send(session, "POST", "/api/orderpayment/v2/payment-checkout-summary", Option.Some(summary_body), "application/json; charset=utf-8", csrf)?
+    let summary_src: Vec<u8> = std.bytes.of_str(summary_text)
+    let summary: PaymentSummaryParsed = try {
+        parse_payment_summary(summary_src.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Payment summary returned unexpected JSON" },
+    }
+
+    let wallet_text: str = api_get(session, "/api/walletservice/v3/wallet-items")?
+    let wallet_items: Vec<WalletItemOut> = parse_wallet_items(wallet_text)?
+
+    let checks_result: Vec<PaymentCheckOut> = Vec.new()
+    let checks_attempt: bool = try {
+        let basket: Option<BasketTotalReq> = Option.None
+        if cs.totals_items is .Some(total) {
+            let (amount, currency) = split_money(total)
+            basket = Option.Some(BasketTotalReq { amount, currency })
+        }
+        let order_id: Option<str> = or_opt(cs.order_id, cart.order_id)
+        let checks_req = PaymentChecksReq { basket_total: basket, order_id }
+        let checks_body: str = std.json.encode(checks_req)
+        let checks_text: str = api_send(session, "POST", "/api/paymentchecks/v1/payment-checks/available", Option.Some(checks_body), "application/json; charset=utf-8", csrf)?
+        checks_result = parse_payment_checks(checks_text)?
+        true
+    } catch {
+        Error { .. } => false,
+    }
+    let _ = checks_attempt
+
+    PaymentOptionsOut {
+        store_id: session.store_id.clone(),
+        payment_method_groups: summary.groups,
+        checkout_payment: summary.checkout_payment,
+        checkout_restrictions: summary.restrictions,
+        wallet_items,
+        payment_checks: checks_result,
+    }
+}
+
+pub fn get_payment_options() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let session: Session = load_session()?
+    let out: PaymentOptionsOut = payment_options_for(session)?
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PrepareOut {
+    summary: CheckoutSummaryOut,
+    slots: Option<SlotsOut>,
+    slots_error: Option<str>,
+    payments: PaymentOptionsOut,
+    ready_to_place_order: bool,
+}
+
+pub fn checkout_prepare() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let session: Session = load_session()?
+    let summary: CheckoutSummaryOut = checkout_summary_for(session)?
+    let ready: bool = summary.can_checkout && summary.checkout_restrictions.len() == 0u64 && summary.delivery is .Some(_) && summary.item_count > 0u64
+    let slots_attempt: (Option<SlotsOut>, Option<str>) = try {
+        (Option.Some(slots_for(session, 7u64, false)?), Option.None)
+    } catch {
+        Error { message, .. } => (Option.None, Option.Some(message)),
+    }
+    let payments: PaymentOptionsOut = payment_options_for(session)?
+    let out = PrepareOut {
+        summary,
+        slots: slots_attempt.0,
+        slots_error: slots_attempt.1,
+        payments,
+        ready_to_place_order: ready,
+    }
+    std.json.encode(out)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OrderOut {
+    order_id: Option<str>,
+    status: Option<str>,
+    order_reference: Option<str>,
+    total_items: Option<u64>,
+    delivery_method: Option<str>,
+    delivery_type: Option<str>,
+    slot_id: Option<str>,
+    delivery_start: Option<str>,
+    delivery_end: Option<str>,
+    total: Option<str>,
+    savings: Option<str>,
+    was_edited: Option<bool>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OrdersOut {
+    orders: Vec<OrderOut>,
+    next_page_token: Option<str>,
+}
+
+priv fn empty_order(order_id: str) -> OrderOut {
+    OrderOut {
+        order_id: Option.Some(order_id.clone()),
+        status: Option.None,
+        order_reference: Option.None,
+        total_items: Option.None,
+        delivery_method: Option.None,
+        delivery_type: Option.None,
+        slot_id: Option.None,
+        delivery_start: Option.None,
+        delivery_end: Option.None,
+        total: Option.None,
+        savings: Option.None,
+        was_edited: Option.None,
+    }
+}
+
+priv fn order_from(c: std.json.Cursor, fallback_id: Option<str>) -> OrderOut fails { std.json.Bad } {
+    let order_id: Option<str> = c.opt_str("orderId")?
+    if order_id is .None {
+        order_id = clone_opt_str(fallback_id)
+    }
+    let delivery_start: Option<str> = Option.None
+    let delivery_end: Option<str> = Option.None
+    if c.opt_field("dates")? is .Some(dates) {
+        delivery_start = dates.opt_str("deliveryStartDate")?
+        delivery_end = dates.opt_str("deliveryEndDate")?
+    }
+    let total: Option<str> = Option.None
+    let savings: Option<str> = Option.None
+    if c.opt_field("orderTotals")? is .Some(totals) {
+        total = money_field(totals, "totalPrice")?
+        if total is .None {
+            total = money_field(totals, "finalPrice")?
+        }
+        savings = money_field(totals, "totalSavings")?
+    }
+    OrderOut {
+        order_id,
+        status: c.opt_str("status")?,
+        order_reference: c.opt_str("orderReference")?,
+        total_items: c.opt_u64("totalItems")?,
+        delivery_method: c.opt_str("deliveryMethod")?,
+        delivery_type: c.opt_str("deliveryType")?,
+        slot_id: c.opt_str("slotId")?,
+        delivery_start,
+        delivery_end,
+        total,
+        savings,
+        was_edited: c.opt_bool("wasEdited")?,
+    }
+}
+
+priv fn parse_orders_list(src: [u8], limit: u64) -> OrdersOut fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let orders: Vec<OrderOut> = Vec.new()
+    let entities: Option<std.json.Cursor> = Option.None
+    if root.opt_field("entities")? is .Some(ents) {
+        if ents.opt_field("order")? is .Some(map) {
+            entities = Option.Some(map)
+        }
+    }
+    if root.opt_field("result")? is .Some(result) {
+        let it = result
+        loop {
+            if orders.len() >= limit {
+                break
+            }
+            match it.next_elem()? {
+                .Some(el) => {
+                    let id: str = el.as_str()?
+                    if entities is .Some(map) {
+                        if map.opt_field(id.clone())? is .Some(entity) {
+                            orders.push(order_from(entity, Option.Some(id))?)
+                        } else {
+                            orders.push(empty_order(id))
+                        }
+                    } else {
+                        orders.push(empty_order(id))
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    OrdersOut {
+        orders,
+        next_page_token: root.opt_str("nextPageToken")?,
+    }
+}
+
+pub fn list_orders(limit: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let session: Session = load_session()?
+    let cap: u64 = if limit < 1u64 { 1u64 } else if limit > 50u64 { 50u64 } else { limit }
+    let text: str = api_get(session, "/api/order/v6/orders")?
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let parsed: OrdersOut = try {
+        parse_orders_list(src.view_of(), cap)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Orders list returned unexpected JSON" },
+    }
+    std.json.encode(parsed)
+}
+
+pub fn get_order(order_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let id: str = order_id.trim().clone()
+    if id.len() == 0 {
+        fail Error { message: "orderId is required" }
+    }
+    let session: Session = load_session()?
+    let text: str = api_get(session, "/api/order/v6/orders/${url_encode(id)}")?
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let parsed: OrderOut = try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        let found: Option<std.json.Cursor> = Option.None
+        if root.opt_field("entities")? is .Some(ents) {
+            if ents.opt_field("order")? is .Some(map) {
+                if map.opt_field(id.clone())? is .Some(entity) {
+                    found = Option.Some(entity)
+                }
+            }
+        }
+        if found is .None {
+            if root.opt_field("result")? is .Some(result) {
+                if result.kind()? is .Object {
+                    found = Option.Some(result)
+                }
+            }
+        }
+        if found is .None && root.opt_str("orderId")? is .Some(_) {
+            found = Option.Some(root)
+        }
+        let .Some(entity) = found else {
+            fail Error { message: "Order $id was not found in the response.", code: "ORDER_NOT_FOUND" }
+        }
+        order_from(entity, Option.Some(id.clone()))?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Order response returned unexpected JSON" },
+        _ => ?,
+    }
+    std.json.encode(parsed)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PaymentMethodReq {
+    group: str,
+    @std.Json(rename: "type")
+    method_type: str,
+    to_save: bool,
+    @std.Json(omit_empty: true)
+    wallet_item_id: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CheckoutReq {
+    @std.Json(omit_empty: true)
+    billing_address_id: Option<str>,
+    payment_method: PaymentMethodReq,
+    @std.Json(omit_empty: true)
+    payment_check_ids: Option<Vec<str>>,
+    redirect_url: str,
+}
+
+pub struct PlaceOrderRequest {
+    pub confirm: bool,
+    pub payment_method_group: Option<str>,
+    pub payment_method_type: Option<str>,
+    pub wallet_item_id: Option<str>,
+    pub to_save: bool,
+    pub payment_check_ids: Vec<str>,
+    pub billing_address_id: Option<str>,
+    pub acknowledge_terms: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PspSessionOut {
+    environment: Option<str>,
+    has_public_key: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PlaceOrderOut {
+    status: str,
+    order_id: Option<str>,
+    checkout_id: Option<str>,
+    complete_url: Option<str>,
+    mode: Option<str>,
+    authentication_url: Option<str>,
+    psp_session: Option<PspSessionOut>,
+    note: Option<str>,
+    terms_acknowledged: bool,
+    terms_error: Option<str>,
+    warnings: Vec<str>,
+    response_type: Option<str>,
+}
+
+priv fn id_field(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(field) {
+        match field.kind()? {
+            .Str => return Option.Some(field.as_str()?),
+            .Number => {
+                let value: u64 = field.as_u64()?
+                let s: str = ""
+                s.push_u64(value)
+                return Option.Some(s)
+            },
+            _ => {},
+        }
+    }
+    Option.None
+}
+
+priv fn clone_str_vec(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for value in values {
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn empty_warnings() -> Vec<str> {
+    Vec.new<str>()
+}
+
+pub fn place_order(input: PlaceOrderRequest) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    if !input.confirm {
+        fail Error { message: "Refusing to place an order: pass confirm=true only when you intend to submit the purchase.", code: "CONFIRM_REQUIRED" }
+    }
+    let session: Session = load_session()?
+    let cart_text: str = api_get(session, "/api/cart/v1/carts/active")?
+    let cart: CartData = decode_cart(cart_text, "Cart")?
+    let cs_text: str = api_get(session, "/api/cart/v1/carts/active/checkout-summary")?
+    let cs: CartData = decode_cart(cs_text, "Checkout summary")?
+
+    let restrictions: Vec<str> = clone_str_vec(cs.checkout_restrictions)
+    if !cs.can_checkout {
+        let joined: str = std.text.join(clone_str_vec(restrictions), ", ")
+        fail Error { message: "Cart cannot check out right now (restrictions: $joined).", code: "CANNOT_CHECKOUT" }
+    }
+    if restrictions.len() > 0u64 {
+        let joined: str = std.text.join(restrictions, ", ")
+        fail Error { message: "Cart has checkout restrictions: $joined.", code: "CHECKOUT_RESTRICTIONS" }
+    }
+    let delivery: Option<DeliveryOut> = match cs.delivery {
+        .Some(d) => Option.Some(d),
+        .None => cart.delivery,
+    }
+    if delivery is .None {
+        fail Error { message: "No delivery slot is selected; call ica_list_delivery_slots and ica_select_delivery_slot first.", code: "MISSING_SLOT" }
+    }
+    if cart.items.len() == 0u64 {
+        fail Error { message: "Cart is empty.", code: "EMPTY_BASKET" }
+    }
+    let warnings: Vec<str> = empty_warnings()
+    if delivery is .Some(d) {
+        if slot_is_expired(d.expiry) {
+            warnings.push("The selected delivery slot reservation has expired; the server may reject the checkout or require a new slot.")
+        }
+    }
+
+    let csrf: str = fetch_csrf(session)?
+    let terms_acknowledged: bool = false
+    let terms_error: Option<str> = Option.None
+    if input.acknowledge_terms {
+        let terms_result: (bool, Option<str>) = try {
+            let _ = api_request(session, "POST", "/api/order/v4/checkout/terms-and-conditions/acknowledge", Option.None, Option.None, Option.Some(csrf.clone()))?
+            (true, Option.None)
+        } catch {
+            Error { message, .. } => (false, Option.Some(message)),
+        }
+        terms_acknowledged = terms_result.0
+        terms_error = terms_result.1
+    }
+
+    let group_name: str = match input.payment_method_group {
+        .Some(v) => v.clone(),
+        .None => "PAY_NOW",
+    }
+    let method_type: str = match input.payment_method_type {
+        .Some(v) => v.clone(),
+        .None => "UNKNOWN",
+    }
+    let req = CheckoutReq {
+        billing_address_id: clone_opt_str(input.billing_address_id),
+        payment_method: PaymentMethodReq {
+            group: group_name,
+            method_type,
+            to_save: input.to_save,
+            wallet_item_id: clone_opt_str(input.wallet_item_id),
+        },
+        payment_check_ids: if input.payment_check_ids.len() > 0u64 { Option.Some(clone_str_vec(input.payment_check_ids)) } else { Option.None },
+        redirect_url: "${BASE}/stores/${session.store_id}/checkout/3ds/end",
+    }
+    let body: str = std.json.encode(req)
+    let resp: str = api_send(session, "POST", "/api/orderpayment/v2/checkout", Option.Some(body), "application/vnd.ocado.orderpayment.customer-initiated-active-session-based+json", csrf)?
+    let src: Vec<u8> = std.bytes.of_str(resp)
+    let parsed: PlaceOrderOut = try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        let response_type: Option<str> = root.opt_str("type")?
+        let order_id: Option<str> = id_field(root, "orderId")?
+        let checkout_id: Option<str> = id_field(root, "checkoutId")?
+        let url: Option<str> = root.opt_str("url")?
+        let psp_session: Option<PspSessionOut> = Option.None
+        if root.opt_field("pspSession")? is .Some(ps) {
+            psp_session = Option.Some(PspSessionOut {
+                environment: ps.opt_str("environment")?,
+                has_public_key: ps.opt_field("publicKey")? is .Some(_),
+            })
+        }
+        let complete_url: Option<str> = if order_id is .Some(id) {
+            Option.Some("${BASE}/stores/${session.store_id}/checkout/complete?orderId=${id}")
+        } else {
+            Option.None
+        }
+        let out = PlaceOrderOut {
+            status: "unknown",
+            order_id: id_field(root, "orderId")?,
+            checkout_id: clone_opt_str(checkout_id),
+            complete_url,
+            mode: Option.None,
+            authentication_url: Option.None,
+            psp_session,
+            note: Option.None,
+            terms_acknowledged,
+            terms_error: clone_opt_str(terms_error),
+            warnings: clone_str_vec(warnings),
+            response_type: clone_opt_str(response_type),
+        }
+        if response_type is .Some(kind) && kind == "checkout-result-response" || out.order_id is .Some(_) {
+            out.status = "completed"
+        } else if response_type is .Some(kind) && kind == "payment-session-response" {
+            out.status = "payment_required"
+            out.mode = Option.Some("psp_session")
+            out.authentication_url = clone_opt_str(url)
+            out.note = Option.Some("ICA started a hosted payment session. Complete card authentication in the ICA checkout in Chromium; then pass the PSP resultToken to ica_complete_payment.")
+        } else if url is .Some(link) && link.trim().len() > 0u64 {
+            out.status = "payment_required"
+            out.mode = Option.Some("authentication_url")
+            out.authentication_url = clone_opt_str(url)
+            out.note = Option.Some("Open authenticationUrl to finish payment/3DS, then pass the resulting resultToken to ica_complete_payment.")
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Checkout returned unexpected JSON" },
+    }
+    std.json.encode(parsed)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CompletePaymentReq {
+    result_token: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CompletePaymentOut {
+    status: str,
+    order_id: Option<str>,
+    complete_url: Option<str>,
+    response_type: Option<str>,
+}
+
+pub fn complete_payment(result_token: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { Error } {
+    let token: str = result_token.trim().clone()
+    if token.len() == 0u64 {
+        fail Error { message: "resultToken is required" }
+    }
+    let session: Session = load_session()?
+    let csrf: str = fetch_csrf(session)?
+    let req = CompletePaymentReq { result_token: token }
+    let body: str = std.json.encode(req)
+    let resp: str = api_send(session, "POST", "/api/orderpayment/v1/checkout/validate", Option.Some(body), "application/json; charset=utf-8", csrf)?
+    let src: Vec<u8> = std.bytes.of_str(resp)
+    let parsed: CompletePaymentOut = try {
+        let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+        let response_type: Option<str> = root.opt_str("type")?
+        let order_id: Option<str> = id_field(root, "orderId")?
+        if order_id is .None && root.opt_field("order")? is .Some(order) {
+            order_id = id_field(order, "orderId")?
+        }
+        let status: str = if order_id is .Some(_) { "completed" } else { "unknown" }
+        let complete_url: Option<str> = if order_id is .Some(id) {
+            Option.Some("${BASE}/stores/${session.store_id}/checkout/complete?orderId=${id}")
+        } else {
+            Option.None
+        }
+        CompletePaymentOut {
+            status,
+            order_id,
+            complete_url,
+            response_type,
+        }
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "Payment completion returned unexpected JSON" },
+    }
+    std.json.encode(parsed)
+}
