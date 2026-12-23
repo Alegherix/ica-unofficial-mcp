@@ -60,6 +60,26 @@ Then register the MCP server in your client. Example for omp
 Keep ICA Handla open and logged in in Chromium while using it; the CLI reads the live
 cookie DB on each request and refreshes CSRF from the store page.
 
+## Store coverage
+
+ICA Handla uses **one shared API for every online ICA store**; there is no per-store API.
+The store is selected by the store id in the request path (`/stores/{storeId}/api/...`)
+and the browser's `basePath` cookie. Only stores with an online version (`onlineVersion >= 2`)
+exist in Handla; `ica-handla store` currently returns 355 online stores, including
+home-delivery-only, pickup-only, and both. Prices, assortment, delivery methods, and
+slots are per-store API data rather than hardcoded values.
+
+This implementation derives the store id from Chromium's `basePath` cookie and accepts
+any online store id through `ICA_STORE_ID`, for example:
+
+```bash
+ica-handla store 11122                  # find online store ids by postal code
+ICA_STORE_ID=1003714 ica-handla search "mjölk"
+```
+
+If an overridden store returns `UNAUTHORIZED` during checkout, open that store in
+Chromium and make sure you are logged in there so the session is valid for that store.
+
 ## Usage
 
 ```bash
@@ -134,10 +154,10 @@ CLI output is JSON on stdout, errors are JSON on stderr with exit code 1.
 
 ## Reverse-engineered API surface
 
-All requests go to `https://handlaprivatkund.ica.se`, with relative `/api/...` paths and
-the `basePath=/stores/{storeId}` cookie, `ecom-request-source: web`, browser UA, and
-`X-CSRF-TOKEN` (scraped from `"csrf":{"token":"..."}` on the store HTML page) for
-mutations.
+All requests go to `https://handlaprivatkund.ica.se`, with store-scoped paths
+`/stores/{storeId}/api/...` (matching the storefront SPA), `ecom-request-source: web`,
+browser UA, and `X-CSRF-TOKEN` (scraped from `"csrf":{"token":"..."}` on the store HTML
+page) for mutations.
 
 | Area | Endpoint | Notes |
 |---|---|---|
@@ -177,7 +197,9 @@ mutations.
 - The final payment step cannot be fully automated when ICA returns a hosted PSP session
   or external auth URL (3DS/Swish) and the account has no saved payment method. The tool
   explicitly returns that URL/session rather than pretending the order completed.
-- ICAs Handla backend requires the store selected in the browser (`basePath` cookie);
-  switching stores is done in the browser for now (`ICA_STORE_ID` can override the id).
+- The API is shared by all online ICA Handla stores; `basePath` / `ICA_STORE_ID` selects
+  the store context. Offline stores are not in Handla, and pickup-only stores have no
+  home-delivery slots. Switching the store in Chromium updates the default; `ICA_STORE_ID`
+  can target another online store id.
 - Cookie decryption shells out to `openssl enc -d -aes-128-cbc` and reads Chromium's
   cookie DB through `sqlite3`; `secret-tool` supplies the Linux keyring secret.

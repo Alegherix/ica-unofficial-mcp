@@ -282,8 +282,6 @@ pub fn load_session() -> Session needs { std.sys.Env, std.sys.Fs, std.sys.Proces
         header.push_str(c.value)
         header.push_str("; ")
     }
-    header.push_str("basePath=/stores/")
-    header.push_str(store_id)
     let cookie_header: str = try {
         header.to_str()?
     } catch {
@@ -293,7 +291,7 @@ pub fn load_session() -> Session needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     names.sort()
     Session {
         store_id,
-        base_path: if base_path.len() > 0 { base_path } else { "/stores/${store_id}" },
+        base_path: "/stores/${store_id}",
         cookie_header,
         cookie_names: names,
         cookie_db: db,
